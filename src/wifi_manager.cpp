@@ -6,6 +6,7 @@
 #include <time.h>
 #include <atomic>
 #include "esp_random.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/event_groups.h"
@@ -22,7 +23,11 @@ static const char *TAG = "wifi";
 static EventGroupHandle_t s_wifi_event_group = NULL;
 static bool s_wifi_started = false;
 static bool s_wifi_stack_ready = false;
-static bool s_sta_configured = false;
+// Read by the event handler (sys_evt task) and written by the network task.
+static std::atomic<bool> s_sta_configured{false};
+// Last time the station showed life: start, a connect request, a disconnect or an IP.
+static std::atomic<int64_t> s_station_activity_us{0};
+static void note_station_activity(void) { s_station_activity_us.store(esp_timer_get_time(), std::memory_order_relaxed); }
 static bool s_recovery_ap_started = false;
 static esp_netif_t *s_ap_netif = NULL;
 static bool s_sntp_started = false;
@@ -52,11 +57,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
     if (event_base == WIFI_EVENT) {
         switch (event_id) {
         case WIFI_EVENT_STA_START:
+            note_station_activity();
             if (s_sta_configured) esp_wifi_connect();
             break;
         case WIFI_EVENT_STA_DISCONNECTED:
+            note_station_activity();
             if (s_sta_configured) {
-                ESP_LOGW(TAG, "Disconnected, reconnecting...");
+                const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)event_data;
+                ESP_LOGW(TAG, "Disconnected (reason %d), reconnecting...", d ? d->reason : -1);
                 esp_wifi_connect();
             }
             xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
@@ -66,6 +74,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        note_station_activity();
         ESP_LOGI(TAG, "Connected, IP: " IPSTR, IP2STR(&event->ip_info.ip));
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
         start_sntp_once();
@@ -117,10 +126,15 @@ void wifi_init(const char *ssid, const char *password, const char *timezone, con
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    // Set before esp_wifi_start(): its STA_START event is handled on the event
+    // task and may run before this function resumes. With the flag still false
+    // the handler skipped esp_wifi_connect(), no disconnect event ever followed,
+    // and the display stayed offline until the next reboot.
+    s_sta_configured = true;
+    note_station_activity();
     ESP_ERROR_CHECK(esp_wifi_start());
 
     s_wifi_started = true;
-    s_sta_configured = true;
     ESP_LOGI(TAG, "Connecting to configured Wi-Fi...");
 
     // Wait up to 10 seconds for initial connection
@@ -130,6 +144,19 @@ void wifi_init(const char *ssid, const char *password, const char *timezone, con
     if (!(bits & WIFI_CONNECTED_BIT)) {
         ESP_LOGW(TAG, "Initial connection timed out, will retry in background");
     }
+}
+
+void wifi_recover_if_stalled(void)
+{
+    if (!s_wifi_started || !s_sta_configured || s_trial_active || wifi_is_connected()) return;
+    const int64_t now = esp_timer_get_time();
+    if (now - s_station_activity_us.load(std::memory_order_relaxed) < 30 * 1000000LL) return;
+    // No connect attempt has shown life for 30 s: restart it. A connect already
+    // in progress refuses, so drop it; the disconnect event reconnects.
+    note_station_activity();
+    esp_err_t err = esp_wifi_connect();
+    ESP_LOGW(TAG, "Station idle while offline; connect retry: %s", esp_err_to_name(err));
+    if (err != ESP_OK) esp_wifi_disconnect();
 }
 
 bool wifi_is_connected(void)

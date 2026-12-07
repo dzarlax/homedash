@@ -641,6 +641,7 @@ static void network_task(void *param)
     bool app_validated = false;
     for (;;) {
         halt_if_settings_fail_closed();
+        wifi_recover_if_stalled();
         voice_pair::EntropyReady pair_ready{wifi_is_connected(),wifi_pairing_time_is_valid()};
         if(!s_clear_boot_checked && pair_ready.wifi_connected && pair_ready.time_valid) {
             auto *boot=new(std::nothrow) voice_pair_store::State{};
