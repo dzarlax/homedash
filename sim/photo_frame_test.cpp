@@ -787,6 +787,12 @@ int main() {
   photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr);
   assert(photo_state()->cards[0].pixels && overlay == visible_overlay && last_slide == slide_before);
   fake_seconds += 101; last_ready = fake_seconds; last_poll = fake_seconds; last_slide = fake_seconds; context_poll = fake_seconds;
+  // Past its expiry the card stays visible while the replacement is fetched,
+  // and is dropped only once the grace period is over without one.
+  tick(nullptr); assert(photo_state()->cards[0].pixels && overlay == visible_overlay);
+  if (busy) { photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
+  assert(photo_state()->cards[0].pixels);
+  fake_seconds += kCardStaleGraceS; last_ready = fake_seconds; last_poll = fake_seconds; last_slide = fake_seconds;
   tick(nullptr); assert(!photo_state()->cards[0].pixels && overlay == visible_overlay);
   // A context delayed in transit must not extend an already expired card.
   context_poll = 0; tick(nullptr); assert(photo_state()->job.kind == CONTEXT);
@@ -929,9 +935,9 @@ int main() {
   photo_test_alloc_fail_after = 0; photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
   assert(photo_state()->cards[0].pixels == pixels && photo_state()->cards[0].object == panel && !busy && card_retry > esp_timer_get_time() / 1000000);
   photo_test_alloc_fail_after = -1;
-  // True TTL expires the card but leaves the local clock present.
+  // True TTL expiry keeps the card (and the local clock) until a replacement arrives.
   photo_state()->cards[0].meta.expires_at = server_now() + 1; ++fake_seconds; tick(nullptr);
-  assert(!photo_state()->cards[0].pixels && clock_panel == clock);
+  assert(photo_state()->cards[0].pixels == pixels && photo_state()->cards[0].object == panel && clock_panel == clock);
   // The expiry itself schedules the replacement poll: 10 s after the previous
   // poll (here it ran 1 s ago), not after the regular 60 s interval.
   last_poll = fake_seconds; tick(nullptr); assert(!busy || photo_state()->job.kind != CONTEXT);
@@ -939,11 +945,23 @@ int main() {
   // A second card expiring shortly after must not defeat the 10 s floor.
   { const int64_t scheduled = context_poll; photo_state()->cards[1].pixels = static_cast<uint8_t *>(heap_caps_malloc(4, MALLOC_CAP_SPIRAM));
     photo_state()->cards[1].meta.expires_at = server_now(); ++fake_seconds; last_poll = fake_seconds; last_ready = fake_seconds; tick(nullptr);
-    assert(!photo_state()->cards[1].pixels && context_poll == scheduled && (!busy || photo_state()->job.kind != CONTEXT));
+    assert(photo_state()->cards[1].pixels && context_poll == scheduled && (!busy || photo_state()->job.kind != CONTEXT));
     if (busy) { photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr); } }
   fake_seconds += 7; last_poll = fake_seconds; last_ready = fake_seconds; tick(nullptr); assert(!busy || photo_state()->job.kind != CONTEXT);
   if (busy) { photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
   fake_seconds += 1; last_poll = fake_seconds; last_ready = fake_seconds; tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT);
+  // The poll brings a replacement: the expired card stays until its pixels
+  // arrive and is then swapped in place, so the slot is never empty.
+  photo_state()->job.context = photo_state()->context; photo_state()->job.context.server_time = server_now();
+  photo_state()->job.context.blocks[0].id[0] = 'g'; photo_state()->job.context.blocks[0].expires_at = server_now() + 100;
+  card_retry = 0; photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(busy && photo_state()->job.kind == CARD && photo_state()->job.staging);
+  assert(photo_state()->cards[0].pixels == pixels && photo_state()->cards[0].object == panel);
+  { uint8_t *replacement = photo_state()->job.staging;
+    memset(replacement, 0, (size_t)photo_state()->job.card.width * photo_state()->job.card.height * 4);
+    photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+    assert(photo_state()->cards[0].pixels == replacement && photo_state()->cards[0].meta.id[0] == 'g' && photo_state()->cards[0].object); }
+  context_poll = 0; last_poll = fake_seconds; tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT);
   photo_state()->job.context = {}; photo_state()->job.context.version = 3; photo_state()->job.context.server_time = server_now();
   photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
   assert(!photo_state()->cards[0].pixels && !photo_state()->cards[1].pixels && !clock_panel);
