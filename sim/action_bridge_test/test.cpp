@@ -205,5 +205,35 @@ int main() {
     assert(calls==1); // No SDK request attempted on any null client.
     init_fail=false; bridge_fetch_and_update(); assert(!s_data.load()->health_state.last_attempt_failed);
     reset("[]"); bridge_fetch_calendar(2026,10,31); assert(!s_cal_data.last_attempt_failed);
+
+    // A selected date is fetched even when its wake-up request was lost, and
+    // the periodic refresh follows the selection instead of the last fetched day.
+    reset(R"([{"s":"Standup","sh":9,"sm":0,"eh":9,"em":15}])"); fake_now=2000000000;
+    bridge_fetch_calendar(2026,11,30); assert(s_cal_data.valid && s_cal_data.day==30 && s_cal_data.count==1);
+    bridge_calendar_select(2026,12,1);                 // midnight rollover; no queue entry delivered
+    oldcalls=calls; bridge_refresh_calendar_if_due();
+    assert(calls==oldcalls+1 && s_cal_data.valid && s_cal_data.month==12 && s_cal_data.day==1);
+    oldcalls=calls; bridge_refresh_calendar_if_due(); assert(calls==oldcalls); // no hot loop
+    // Rapid taps: only the last selection is fetched.
+    bridge_calendar_select(2026,12,2); bridge_calendar_select(2026,12,3); bridge_calendar_select(2026,12,4);
+    oldcalls=calls; bridge_refresh_calendar_if_due(); assert(calls==oldcalls+1 && s_cal_data.day==4);
+    // Newly selected day fails: quick retries while nothing is on screen, then the normal interval.
+    response_status=500; bridge_calendar_select(2026,12,5); bridge_refresh_calendar_if_due();
+    assert(!s_cal_data.valid && s_cal_data.day==5 && s_cal_data.last_attempt_failed && s_cal_data.failures==1);
+    for (int i=2;i<=4;i++) {
+        oldcalls=calls; fake_now+=4999000; bridge_refresh_calendar_if_due(); assert(calls==oldcalls);
+        fake_now+=1000; bridge_refresh_calendar_if_due(); assert(calls==oldcalls+1 && s_cal_data.failures==i);
+    }
+    oldcalls=calls; fake_now+=5000000; bridge_refresh_calendar_if_due(); assert(calls==oldcalls); // now 30 s
+    fake_now+=25000000; bridge_refresh_calendar_if_due(); assert(calls==oldcalls+1);
+    response_status=200; fake_now+=30000000; bridge_refresh_calendar_if_due();
+    assert(s_cal_data.valid && s_cal_data.day==5 && !s_cal_data.last_attempt_failed && s_cal_data.failures==0);
+    // Offline: a scheduled refresh waits, a new selection is marked failed at once.
+    connected=false; oldcalls=calls; fake_now+=200000000; bridge_refresh_calendar_if_due();
+    assert(calls==oldcalls && s_cal_data.valid && !s_cal_data.last_attempt_failed);
+    bridge_calendar_select(2026,12,6); bridge_refresh_calendar_if_due();
+    assert(calls==oldcalls && !s_cal_data.valid && s_cal_data.day==6 && s_cal_data.last_attempt_failed);
+    connected=true;
+    puts("PASS: calendar follows the selected date, survives lost requests, coalesces taps and retries quickly");
     puts("PASS: dashboard receipt, stale retention, recovery, selected-day failure; typed action HTTP, explicit intents, bounded responses, legacy acceptance, normalized observations, safe errors and single-entity merge");
 }

@@ -135,6 +135,7 @@ struct bridge_cal_data_t {
     int   year, month, day;
     int64_t received_ms;
     bool last_attempt_failed;
+    int  failures;            // consecutive failed attempts for this date
     bool completeness_known;
     bool sources_partial;
     bool cache_stale;
@@ -175,7 +176,10 @@ bool bridge_fetch_and_update(void);
 void bridge_toggle_light(const char *entity_id);
 void bridge_climate_action(const char *entity_id, const char *action, float temperature, const char *hvac_mode);
 void bridge_fetch_calendar(int year, int month, int day);
+// Fetches the date selected in the UI first, otherwise refreshes the last date when due.
 void bridge_refresh_calendar_if_due(void);
+// Records the date the UI shows; safe from any task. The network task fetches it.
+void bridge_calendar_select(int year, int month, int day);
 bool bridge_copy_data(bridge_data_t *out);
 bool bridge_has_data(void);
 bool bridge_copy_calendar_data(bridge_cal_data_t *out);

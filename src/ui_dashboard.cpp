@@ -5,6 +5,7 @@
 #include "config.h"
 #include "wifi_manager.h"
 #include "bridge.h"
+#include "calendar_refresh.h"
 #include "action_feedback_runtime.h"
 #include "web_sync.h"
 #include "weather_icons.h"
@@ -1534,8 +1535,12 @@ void ui_dashboard_update_weather(const bridge_weather_t *data)
 void ui_dashboard_update_ha_calendar(const bridge_cal_data_t *data)
 {
     if (data && data->year > 0 && (data->year != sel_year || data->month != sel_month || data->day != sel_day)) return;
+    // A day without events yet stays in "loading" through the first quick
+    // retries; only repeated failures switch it to the no-data message.
+    const bool show_failure = data && data->last_attempt_failed &&
+                              (data->valid || data->failures > calendar_refresh_t::kFastRetries);
     if (data) {
-        update_receipt_label(lbl_calendar_freshness, data->valid, data->last_attempt_failed, data->received_ms);
+        update_receipt_label(lbl_calendar_freshness, data->valid, show_failure, data->received_ms);
         if (data->valid && data->sources_partial && !data->last_attempt_failed && lbl_calendar_freshness) {
             int64_t age = esp_timer_get_time() / 1000 - data->received_ms;
             if (age < 0) age = 0;
@@ -1546,10 +1551,10 @@ void ui_dashboard_update_ha_calendar(const bridge_cal_data_t *data)
     if (!data || !data->valid) {
         ui_calendar_snapshot.valid = false;
         last_cal_event_count = -2;
-        update_day_context(sel_year, sel_month, sel_day, -2);
+        update_day_context(sel_year, sel_month, sel_day, show_failure || !data ? -2 : -1);
         if (lbl_hero_status) set_static_ui_label(lbl_hero_status, "Календарь");
-        if (lbl_hero_title) set_static_ui_label(lbl_hero_title, data && !data->last_attempt_failed ? "Загружаю расписание" : "Нет данных календаря");
-        if (lbl_hero_time) lv_label_set_text(lbl_hero_time, data && !data->last_attempt_failed ? "" : ui_text("Проверьте подключение в настройках"));
+        if (lbl_hero_title) set_static_ui_label(lbl_hero_title, data && !show_failure ? "Загружаю расписание" : "Нет данных календаря");
+        if (lbl_hero_time) lv_label_set_text(lbl_hero_time, data && !show_failure ? "" : ui_text("Проверьте подключение в настройках"));
         if (lbl_no_events) lv_obj_add_flag(lbl_no_events, LV_OBJ_FLAG_HIDDEN);
         for (lv_obj_t *label : lbl_events) {
             if (label) lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);

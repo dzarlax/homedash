@@ -438,6 +438,9 @@ static void complete_recovery_request(const network_request_t *request)
 
 void request_calendar_date(int year, int month, int day)
 {
+    // The selection itself never drops; the queue entry only wakes the network
+    // task early, so losing it to a full queue costs at most one loop tick.
+    bridge_calendar_select(year, month, day);
     network_request_t req = { REQUEST_CALENDAR, year, month, day, {} };
     if (s_request_queue) xQueueSend(s_request_queue, &req, 0);
 }
@@ -681,7 +684,7 @@ static void network_task(void *param)
         network_request_t req = {};
         while (xQueueReceive(s_request_queue, &req, 0) == pdTRUE) {
             if (req.kind == REQUEST_RECOVERY_CONFIG) complete_recovery_request(&req);
-            else if (req.kind == REQUEST_CALENDAR) bridge_fetch_calendar(req.year, req.month, req.day);
+            else if (req.kind == REQUEST_CALENDAR) bridge_refresh_calendar_if_due();
             else if (req.kind == REQUEST_TOGGLE) bridge_toggle_light(req.entity);
             else if (req.kind == REQUEST_CLIMATE) { if (req.action_id) action_run_request(req); else bridge_climate_action(req.entity, req.action, req.temperature, req.mode); }
             else if (req.kind == REQUEST_RECOVERY) recovery_ap_start();
@@ -802,7 +805,7 @@ static void network_task(void *param)
         TickType_t started = xTaskGetTickCount();
         if (xQueueReceive(s_request_queue, &req, pdMS_TO_TICKS(s_action_executor.wait_ms((s_pair_start_waiting||s_has_pending_clear||s_pair_code_visible.load())?1000:TICK_MS))) == pdTRUE) {
             if (req.kind == REQUEST_RECOVERY_CONFIG) complete_recovery_request(&req);
-            else if (req.kind == REQUEST_CALENDAR) bridge_fetch_calendar(req.year, req.month, req.day);
+            else if (req.kind == REQUEST_CALENDAR) bridge_refresh_calendar_if_due();
             else if (req.kind == REQUEST_TOGGLE) bridge_toggle_light(req.entity);
             else if (req.kind == REQUEST_CLIMATE) { if (req.action_id) action_run_request(req); else bridge_climate_action(req.entity, req.action, req.temperature, req.mode); }
             else if (req.kind == REQUEST_RECOVERY) recovery_ap_start();
@@ -814,6 +817,42 @@ static void network_task(void *param)
         ota_elapsed += elapsed;
         sync_elapsed += elapsed;
     }
+}
+
+// The RGB/GDMA interrupts are allocated on the core that creates the panel.
+// Create it on the LVGL core so bounce-buffer refills do not compete with the
+// Wi-Fi/lwIP/TLS work and critical sections that run on core 0.
+struct panel_init_job_t {
+    SemaphoreHandle_t done;
+    esp_lcd_panel_handle_t panel;
+};
+
+static void panel_init_task(void *arg)
+{
+    auto *job = static_cast<panel_init_job_t *>(arg);
+    job->panel = waveshare_esp32_s3_rgb_lcd_init();
+    xSemaphoreGive(job->done);
+    vTaskDelete(NULL);
+}
+
+static esp_lcd_panel_handle_t rgb_lcd_init_on_lvgl_core(void)
+{
+    StaticSemaphore_t done_storage;
+    panel_init_job_t job = { xSemaphoreCreateBinaryStatic(&done_storage), NULL };
+    const BaseType_t core = LVGL_PORT_TASK_CORE < 0 ? tskNO_AFFINITY : LVGL_PORT_TASK_CORE;
+    if (xTaskCreatePinnedToCore(panel_init_task, "panel_init", 6144, &job,
+                                configMAX_PRIORITIES - 2, NULL, core) != pdPASS) {
+        ESP_LOGW(TAG, "Panel init task unavailable; initializing on the current core");
+        return waveshare_esp32_s3_rgb_lcd_init();
+    }
+    // A hang here would never reach the first Bridge fetch that marks this image
+    // valid; restarting lets the bootloader roll back a pending OTA image.
+    if (xSemaphoreTake(job.done, pdMS_TO_TICKS(10000)) != pdTRUE) {
+        ESP_LOGE(TAG, "Panel init timed out; restarting");
+        esp_restart();
+    }
+    vSemaphoreDelete(job.done);
+    return job.panel;
 }
 
 extern "C" void app_main(void)
@@ -833,7 +872,7 @@ extern "C" void app_main(void)
 
     // 1. Hardware init
     tp_handle = touch_gt911_init();
-    panel_handle = waveshare_esp32_s3_rgb_lcd_init();
+    panel_handle = rgb_lcd_init_on_lvgl_core();
     wavesahre_rgb_lcd_bl_on();
     // Failure leaves brightness unavailable; display operation continues.
     if (!brightness_runtime_start()) ESP_LOGW(TAG, "Brightness restore worker unavailable");

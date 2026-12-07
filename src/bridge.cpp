@@ -80,6 +80,9 @@ static void utf8_strncpy(char *dst, const char *src, size_t dst_size)
 
 static bridge_cal_data_t s_cal_data = {};
 static calendar_refresh_t s_calendar_refresh;
+// Latest date chosen in the UI (packed YYYYMMDD). Written by the LVGL task,
+// read by the network task; a single word, so no queue slot can be lost.
+static std::atomic<int32_t> s_calendar_selected{0};
 static char s_last_error[64] = "Waiting...";
 
 typedef struct {
@@ -909,6 +912,7 @@ static void mark_calendar_failure(int year, int month, int day) {
         s_cal_data.year = year; s_cal_data.month = month; s_cal_data.day = day;
     }
     s_cal_data.last_attempt_failed = true;
+    s_cal_data.failures = s_calendar_refresh.failures;
     xSemaphoreGive(s_data_mutex);
 }
 
@@ -916,7 +920,11 @@ void bridge_fetch_calendar(int year, int month, int day)
 {
     if (!ensure_bridge_storage() || !s_data_mutex) return;
     // Default to a bounded retry; a complete HTTP/JSON reply below promotes to 2 min.
-    s_calendar_refresh.complete(year,month,day,esp_timer_get_time()/1000,true);
+    // Retry sooner while this date has nothing on screen yet.
+    xSemaphoreTake(s_data_mutex, portMAX_DELAY);
+    const bool has_data = s_cal_data.valid && s_cal_data.year == year && s_cal_data.month == month && s_cal_data.day == day;
+    xSemaphoreGive(s_data_mutex);
+    s_calendar_refresh.complete(year,month,day,esp_timer_get_time()/1000,true,has_data);
     if (!wifi_is_connected()) { mark_calendar_failure(year, month, day); return; }
 
     char url[256];
@@ -974,6 +982,7 @@ void bridge_fetch_calendar(int year, int month, int day)
     s_cal_data.valid = true;
     s_cal_data.received_ms = esp_timer_get_time() / 1000;
     s_cal_data.last_attempt_failed = false;
+    s_cal_data.failures = 0;
     s_cal_data.completeness_known = resp.calendar_state != 0;
     s_cal_data.sources_partial = resp.calendar_state == 2;
     s_cal_data.cache_stale = s_cal_data.sources_partial && resp.cache_stale;
@@ -982,7 +991,18 @@ void bridge_fetch_calendar(int year, int month, int day)
     cJSON_Delete(root);
 }
 
+void bridge_calendar_select(int year, int month, int day)
+{
+    s_calendar_selected.store(calendar_pack_date(year, month, day), std::memory_order_release);
+}
+
 void bridge_refresh_calendar_if_due(void) {
- if (!wifi_is_connected() || !s_calendar_refresh.due(esp_timer_get_time()/1000)) return;
- bridge_fetch_calendar(s_calendar_refresh.year,s_calendar_refresh.month,s_calendar_refresh.day);
+    int y = 0, m = 0, d = 0;
+    if (!s_calendar_refresh.next(esp_timer_get_time() / 1000,
+                                 s_calendar_selected.load(std::memory_order_acquire), y, m, d)) return;
+    // Without Wi-Fi a scheduled refresh waits; a newly selected date is still
+    // marked failed at once so the UI leaves "loading" for a clear state.
+    if (!wifi_is_connected() && s_calendar_refresh.attempted &&
+        y == s_calendar_refresh.year && m == s_calendar_refresh.month && d == s_calendar_refresh.day) return;
+    bridge_fetch_calendar(y, m, d);
 }
