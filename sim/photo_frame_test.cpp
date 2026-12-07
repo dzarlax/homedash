@@ -153,7 +153,7 @@ static void test_paused_photo_redraw(const web_preferences_t &prefs) {
   lv_tileview_set_tile(tileview, nav_tiles[0], LV_ANIM_OFF);
   refresh_photo_display(display);
   assert(lv_obj_is_visible(lbl_datetime));
-  lv_label_set_text(lbl_datetime, "Uncovered dashboard update");
+  lv_label_set_text(lbl_datetime, "Shown");
   assert(refresh_photo_display(display) > 0);
   assert(allocate_buffers());
   memset(buffers[0], 0, PHOTO_FRAME_BYTES);
@@ -228,11 +228,11 @@ static void test_paused_photo_redraw(const web_preferences_t &prefs) {
   assert(refresh_photo_display(display) > 0);
 
   assert(lv_obj_has_flag(tileview, LV_OBJ_FLAG_HIDDEN));
-  lv_label_set_text(lbl_datetime, "Covered dashboard update");
+  lv_label_set_text(lbl_datetime, "Covered");
   assert(refresh_photo_display(display) == 0 && "covered dashboard dirtied the photo");
   detach();
   assert(!lv_obj_has_flag(tileview, LV_OBJ_FLAG_HIDDEN));
-  assert(!strcmp(lv_label_get_text(lbl_datetime), "Covered dashboard update"));
+  assert(!strcmp(lv_label_get_text(lbl_datetime), "Covered"));
   assert(refresh_photo_display(display) > 0);
   lv_obj_add_flag(tileview, LV_OBJ_FLAG_HIDDEN);
   publish(0, "second-fixture");

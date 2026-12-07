@@ -1,4 +1,5 @@
 #include "ui_strings.h"
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -233,6 +234,13 @@ static const entry_t STRINGS[] = {
     {"пароль", "password", "lozinka"},
     {"Гостиная", "Living room", "Dnevna soba"}, {"Кабинет", "Study", "Radna soba"},
     {"Спальня", "Bedroom", "Spavaća soba"}, {"Кухня", "Kitchen", "Kuhinja"},
+    {"Прошли %d: %s", "Done %d: %s", "Završeno %d: %s"},
+    {"идёт · ещё %d мин", "now · %d min left", "u toku · još %d min"},
+    {"идёт · до %02d:%02d", "now · until %02d:%02d", "u toku · do %02d:%02d"},
+    {"через %d мин", "in %d min", "za %d min"},
+    {"через %d ч %02d мин", "in %d h %02d min", "za %d h %02d min"},
+    {"свободно после %02d:%02d", "free after %02d:%02d", "slobodno posle %02d:%02d"},
+    {"ПОГОДА", "WEATHER", "VREME"},
 };
 
 static const char *DAYS[3][7] = {
@@ -249,6 +257,16 @@ static const char *MONTHS_FULL[3][12] = {
     {"Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"},
     {"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"},
     {"januar", "februar", "mart", "april", "maj", "jun", "jul", "avgust", "septembar", "oktobar", "novembar", "decembar"},
+};
+static const char *DAYS_FULL[3][7] = {
+    {"Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"},
+    {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"},
+    {"Ponedeljak", "Utorak", "Sreda", "Četvrtak", "Petak", "Subota", "Nedelja"},
+};
+// Russian dates need the genitive ("7 декабря"); English and Serbian use the nominative.
+static const char *MONTHS_GENITIVE_RU[12] = {
+    "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря",
 };
 static const char *LOCALES[] = {"ru", "en", "sr-Latn"};
 static int active = 0;
@@ -286,4 +304,18 @@ const char *ui_month_name(int month)
 const char *ui_month_name_full(int month)
 {
     return month >= 0 && month < 12 ? MONTHS_FULL[active][month] : "";
+}
+
+const char *ui_day_name_full(int day)
+{
+    return day >= 0 && day < 7 ? DAYS_FULL[active][day] : "";
+}
+
+void ui_format_day_month(char *buf, size_t size, int month, int day)
+{
+    if (!buf || !size) return;
+    if (month < 0 || month > 11) { buf[0] = 0; return; }
+    if (active == 0) std::snprintf(buf, size, "%d %s", day, MONTHS_GENITIVE_RU[month]);
+    else if (active == 1) std::snprintf(buf, size, "%s %d", MONTHS_FULL[1][month], day);
+    else std::snprintf(buf, size, "%d. %s", day, MONTHS_FULL[2][month]);
 }
