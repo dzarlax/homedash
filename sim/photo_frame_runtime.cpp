@@ -70,9 +70,15 @@ photo_result photo_fetch_manifest(const char *, const char *, photo_manifest *m,
   m->stale = 900;
   if (std::getenv("HOMEDASH_SIM_ADAPTIVE_JSON")) m->overlay_context_version = 2;
   if (std::getenv("HOMEDASH_SIM_UNIFIED_JSON")) { m->overlay_context_version = 2; m->scene_context_version = 3; }
+  if (std::getenv("HOMEDASH_SIM_INFO_V4")) { m->overlay_context_version = 2; m->scene_context_version = 3; m->info_context_version = 4; }
   m->count = 2;
   memset(m->frames[0].id, 'a', 64);
   memset(m->frames[1].id, 'b', 64);
+  for (int i = 0; i < 2; ++i) {
+    const char *taken = std::getenv("HOMEDASH_SIM_PHOTO_TAKEN"), *place = std::getenv("HOMEDASH_SIM_PHOTO_PLACE");
+    snprintf(m->frames[i].taken, sizeof(m->frames[i].taken), "%s", taken ? taken : "");
+    snprintf(m->frames[i].place, sizeof(m->frames[i].place), "%s", place ? place : "");
+  }
   return PHOTO_OK;
 }
 photo_result photo_fetch_pixels(const char *, const char *,
@@ -104,6 +110,26 @@ photo_result photo_fetch_context(const char *, const char *, photo_context *out,
   const char *format = std::getenv("HOMEDASH_SIM_PHOTO_CLOCK_FORMAT");
   snprintf(out->locale, sizeof(out->locale), "%s", locale ? locale : "en");
   strcpy(out->timezone, "Europe/Belgrade"); snprintf(out->clock_format, sizeof(out->clock_format), "%s", format ? format : "24h");
+  if (version == 4) {
+    // Fixture: event start is relative to the simulator's (possibly fixed) wall clock.
+    out->version = 4;
+    const char *fixed = std::getenv("HOMEDASH_SIM_FIXED_CLOCK");
+    int64_t wall = fixed ? strtoll(fixed, nullptr, 10) : (int64_t)time(nullptr);
+    if (!std::getenv("HOMEDASH_SIM_INFO_NO_WEATHER")) {
+      photo_info_weather &w = out->weather; w.valid = true; w.temp = 4; w.code = 3; w.is_day = true; w.has_range = true; w.min = -1; w.max = 6;
+      const char *loc = out->locale;
+      snprintf(w.condition, sizeof(w.condition), "%s", !strcmp(loc, "ru") ? "Облачно" : !strcmp(loc, "sr-Latn") ? "Oblačno" : "Cloudy");
+      w.expires_at = out->server_time + 1800;
+    }
+    if (!std::getenv("HOMEDASH_SIM_INFO_NO_EVENT")) {
+      photo_info_event &e = out->event; e.valid = true;
+      const char *title = std::getenv("HOMEDASH_SIM_INFO_EVENT_TITLE"), *in = std::getenv("HOMEDASH_SIM_INFO_EVENT_IN");
+      snprintf(e.title, sizeof(e.title), "%s", title ? title : "Тренировка");
+      e.start = wall + 60 * (in ? atoi(in) : 50); e.end = e.start + 3600;
+      e.partial = std::getenv("HOMEDASH_SIM_INFO_PARTIAL") != nullptr; e.expires_at = out->server_time + 300;
+    }
+    return PHOTO_OK;
+  }
   if (version == 2 || version == 3) {
     const char *path = std::getenv(version == 3 ? "HOMEDASH_SIM_UNIFIED_JSON" : "HOMEDASH_SIM_ADAPTIVE_JSON");
     FILE *file = path ? std::fopen(path, "rb") : nullptr; if (!file) return PHOTO_FAILED;

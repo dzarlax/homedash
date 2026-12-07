@@ -134,6 +134,25 @@ bool text(cJSON *root, const char *name, char *out, size_t cap) {
   strcpy(out, v->valuestring);
   return true;
 }
+// Display text from Bridge: valid UTF-8 without control characters.
+bool display_text(cJSON *root, const char *name, char *out, size_t cap, bool required) {
+  if (!text(root, name, out, cap) || (required && !out[0])) return false;
+  const unsigned char *p = (const unsigned char *)out;
+  while (*p) {
+    int extra = *p < 0x80 ? 0 : (*p & 0xe0) == 0xc0 ? 1 : (*p & 0xf0) == 0xe0 ? 2 : (*p & 0xf8) == 0xf0 ? 3 : -1;
+    if (extra < 0 || (*p < 0x20) || *p == 0x7f) return false;
+    if (extra == 1 && *p < 0xc2) return false;
+    ++p;
+    for (int i = 0; i < extra; ++i, ++p) if ((*p & 0xc0) != 0x80) return false;
+  }
+  return true;
+}
+bool date_text(const char *s) {
+  if (strlen(s) != 10 || s[4] != '-' || s[7] != '-') return false;
+  for (int i = 0; i < 10; ++i) if (i != 4 && i != 7 && (s[i] < '0' || s[i] > '9')) return false;
+  int month = (s[5] - '0') * 10 + (s[6] - '0'), day = (s[8] - '0') * 10 + (s[9] - '0');
+  return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+}
 } // namespace
 photo_result photo_fetch_manifest(const char *base, const char *key,
                                   photo_manifest *out, photo_cancel_fn cancel,
@@ -232,6 +251,8 @@ photo_result photo_fetch_manifest(const char *base, const char *key,
   if (overlay_version && !number(root, "overlay_context_version", 1, 2, &m->overlay_context_version)) ok = false;
   cJSON *scene_version = cJSON_GetObjectItemCaseSensitive(root, "scene_context_version");
   if (scene_version && !number(root, "scene_context_version", 1, 2147483647, &m->scene_context_version)) ok = false;
+  cJSON *info_version = cJSON_GetObjectItemCaseSensitive(root, "info_context_version");
+  if (info_version && !number(root, "info_context_version", 1, 2147483647, &m->info_context_version)) ok = false;
   cJSON *frames = cJSON_GetObjectItemCaseSensitive(root, "frames");
   if (!cJSON_IsArray(frames))
     ok = false;
@@ -245,6 +266,13 @@ photo_result photo_fetch_manifest(const char *base, const char *key,
            hex64(m->frames[i].id) &&
            text(f, "sha256", m->frames[i].sha256, sizeof(m->frames[i].sha256)) &&
            hex64(m->frames[i].sha256);
+      // A caption is optional decoration: a malformed one is dropped, not fatal.
+      cJSON *meta = cJSON_GetObjectItemCaseSensitive(f, "meta");
+      if (ok && cJSON_IsObject(meta)) {
+        photo_frame_entry &e = m->frames[i];
+        if (cJSON_GetObjectItemCaseSensitive(meta, "taken") && (!text(meta, "taken", e.taken, sizeof(e.taken)) || !date_text(e.taken))) e.taken[0] = 0;
+        if (cJSON_GetObjectItemCaseSensitive(meta, "place") && !display_text(meta, "place", e.place, sizeof(e.place), false)) e.place[0] = 0;
+      }
     }
   }
   bool ready = !strcmp(m->state, "ready");
@@ -354,7 +382,7 @@ photo_result photo_fetch_context(const char *base, const char *key, photo_contex
   HeapDiagnosticPhase http_phase(MemoryPhase::PhotoHttp);
   if (diagnostic) *diagnostic = {};
   char url[256];
-  if (!out || (requested_version != 1 && requested_version != 2 && requested_version != 3) || (requested_version == 2 && !hex64(frame_id))) return PHOTO_FAILED;
+  if (!out || requested_version < 1 || requested_version > 4 || (requested_version == 2 && !hex64(frame_id))) return PHOTO_FAILED;
   int url_len = requested_version == 2 ? snprintf(url, sizeof(url), "%s/api/photo-frame/v2/context?frame_id=%s", base, frame_id) : snprintf(url, sizeof(url), "%s/api/photo-frame/v%d/context", base, requested_version);
   if (url_len < 0 || url_len >= (int)sizeof(url)) return PHOTO_FAILED;
   request r(diagnostic);
@@ -409,6 +437,34 @@ photo_result photo_fetch_context(const char *base, const char *key, photo_contex
   cJSON *enabled = cJSON_GetObjectItemCaseSensitive(clock, "enabled");
   bool ok = cJSON_IsObject(root) && unique_object_keys(root) && number(root, "version", requested_version, requested_version, &version) && text(root, "revision", c.revision, sizeof(c.revision)) && hex64(c.revision) && epoch_value(root, "server_time", &c.server_time) && cJSON_IsObject(clock) && cJSON_IsBool(enabled) && text(clock, "locale", c.locale, sizeof(c.locale)) && (!strcmp(c.locale, "ru") || !strcmp(c.locale, "en") || !strcmp(c.locale, "sr-Latn")) && text(clock, "timezone", c.timezone, sizeof(c.timezone)) && c.timezone[0] && text(clock, "clock_format", c.clock_format, sizeof(c.clock_format)) && (!strcmp(c.clock_format, "12h") || !strcmp(c.clock_format, "24h"));
   c.clock_enabled = cJSON_IsTrue(enabled); c.version = version;
+  if (requested_version == 4) {
+    // Structured data only: anything unexpected rejects the whole context.
+    cJSON *weather = cJSON_GetObjectItemCaseSensitive(root, "weather");
+    cJSON *event = cJSON_GetObjectItemCaseSensitive(root, "event");
+    if (!weather || !event || cJSON_GetObjectItemCaseSensitive(root, "blocks")) ok = false;
+    if (ok && !cJSON_IsNull(weather)) {
+      photo_info_weather &w = c.weather;
+      cJSON *is_day = cJSON_GetObjectItemCaseSensitive(weather, "is_day");
+      cJSON *lo = cJSON_GetObjectItemCaseSensitive(weather, "min"), *hi = cJSON_GetObjectItemCaseSensitive(weather, "max");
+      ok = cJSON_IsObject(weather) && number(weather, "temp", -90, 70, &w.temp) && number(weather, "code", 0, 99, &w.code) && cJSON_IsBool(is_day) &&
+           display_text(weather, "condition", w.condition, sizeof(w.condition), false) && epoch_value(weather, "expires_at", &w.expires_at) &&
+           w.expires_at <= c.server_time + 1800 && (!lo == !hi);
+      if (ok && lo) ok = number(weather, "min", -90, 70, &w.min) && number(weather, "max", -90, 70, &w.max) && w.min <= w.max;
+      w.is_day = cJSON_IsTrue(is_day); w.has_range = lo != nullptr; w.valid = ok;
+    }
+    if (ok && !cJSON_IsNull(event)) {
+      photo_info_event &e = c.event;
+      cJSON *partial = cJSON_GetObjectItemCaseSensitive(event, "partial");
+      ok = cJSON_IsObject(event) && display_text(event, "title", e.title, sizeof(e.title), true) && epoch_value(event, "start", &e.start) &&
+           epoch_value(event, "end", &e.end) && e.end > e.start && cJSON_IsBool(partial) && epoch_value(event, "expires_at", &e.expires_at) &&
+           e.expires_at <= c.server_time + 300;
+      e.partial = cJSON_IsTrue(partial); e.valid = ok;
+    }
+    cJSON_Delete(root); if (!ok) return PHOTO_FAILED;
+    *out = c;
+    r.diagnostic.stage = "ok";
+    return PHOTO_OK;
+  }
   if (requested_version >= 2) {
     cJSON *backdrop = cJSON_GetObjectItemCaseSensitive(clock, "backdrop");
     if (requested_version == 2) ok = ok && text(root, "frame_id", c.frame_id, sizeof(c.frame_id)) && hex64(c.frame_id) && !strcmp(c.frame_id, frame_id);
