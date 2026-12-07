@@ -124,6 +124,9 @@ static bool frame_in_manifest(const char *id) {
   return false;
 }
 static int64_t server_anchor = 0, monotonic_anchor = 0, context_poll = 0, card_retry = 0;
+// Uptime of the last context request actually sent; context_poll may be moved
+// earlier to schedule a poll, so throttling must not be based on it.
+static int64_t context_requested = 0;
 static bool context_known = false;
 static char confirmed_timezone[40] = {}, confirmed_posix_timezone[48] = {};
 static lv_obj_t *clock_label = nullptr, *date_label = nullptr, *clock_panel = nullptr;
@@ -730,7 +733,7 @@ static bool process_photo_touch(bool pressed, int x, int y) {
 }
 static void schedule_info() {
   if (overlay && !network_update_pending && ((photo_state()->manifest.scene_context_version == 3 && protocol_negotiated) || shown_in_manifest()) && !busy.load() && (context_poll == 0 || esp_timer_get_time() / 1000000 - context_poll >= 60)) {
-    if (submit(CONTEXT, 0, nullptr)) context_poll = esp_timer_get_time() / 1000000;
+    if (submit(CONTEXT, 0, nullptr)) context_poll = context_requested = esp_timer_get_time() / 1000000;
   }
   if (overlay && !network_update_pending && ((photo_state()->manifest.scene_context_version == 3 && protocol_negotiated) || shown_in_manifest()) && context_known && !busy.load() && esp_timer_get_time() / 1000000 >= card_retry) {
     for (int i = 0; i < photo_state()->context.count; ++i) {
@@ -919,7 +922,17 @@ static void tick(lv_timer_t *) {
   }
   if (completed && result.staging) { heap_caps_free(result.staging); result.staging = nullptr; }
   if (overlay && context_known) {
-    for (int i = 0; i < 3; ++i) if (photo_state()->cards[i].pixels && photo_state()->cards[i].meta.expires_at <= server_now()) clear_card(i);
+    bool expired = false;
+    for (int i = 0; i < 3; ++i) if (photo_state()->cards[i].pixels && photo_state()->cards[i].meta.expires_at <= server_now()) { clear_card(i); expired = true; }
+    // Bridge cards live at most a few minutes (an event card also ends at the
+    // event start/end). Ask for the replacement now instead of leaving the slot
+    // empty until the next 60 s context poll, but never sooner than 10 s after
+    // the previous poll (the poll fires once now - context_poll >= 60).
+    if (expired && context_poll != 0) {
+      const int64_t now_s = esp_timer_get_time() / 1000000;
+      const int64_t due = now_s > context_requested + 10 ? now_s : context_requested + 10;
+      if (due - 60 < context_poll) context_poll = due - 60;
+    }
     render_clock();
   }
   if (info_hidden) set_info_hidden(true);
