@@ -94,6 +94,7 @@ Do not edit build output or generated dependency output directly:
 - `src/ui_dashboard.cpp` - all four UI pages and refresh logic.
 - `src/bridge.cpp` - Bridge API client.
 - `src/ota.cpp` - OTA check and firmware download through Bridge.
+- `src/notice_model.cpp`, `src/ui_notice.cpp` - voice-gateway notice cards polled from Bridge `GET /api/notice/v1/current` every 10 s and shown on `lv_layer_top()`; text is personal data, never log it. Test: `make -C sim test-notice`.
 - `src/config.h` - firmware version and compile-time config.
 - `src/lv_conf.h` - LVGL feature and font configuration.
 - `platformio.ini` - board, toolchain, partitions, LVGL dependency.

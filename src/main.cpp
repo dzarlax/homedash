@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <string.h>
+#include "esp_heap_caps.h"
 #include <atomic>
 #include <new>
 #include "freertos/FreeRTOS.h"
@@ -35,6 +36,8 @@
 #include "voice_pair_signals.h"
 #include "voice_pair_policy.h"
 #include "ui_voice_pair.h"
+#include "ui_voice.h"
+#include "ui_notice.h"
 #include "ui_strings.h"
 #include "voice_reset.h"
 #include "esp_timer.h"
@@ -546,6 +549,27 @@ void request_ota_check(void)
 }
 
 // Background task: WiFi + NTP + Bridge polling + OTA (runs on core 0)
+// Voice-gateway notice cards: the Bridge holds them, the display polls.
+static constexpr uint32_t NOTICE_POLL_MS = 10 * 1000;
+static constexpr uint32_t NOTICE_UNSUPPORTED_POLL_MS = 5 * 60 * 1000;
+static uint64_t notice_now_ms(void) { return (uint64_t)(esp_timer_get_time() / 1000); }
+static bool notice_suppressed(void) { return ui_voice_is_visible() || ui_voice_pair_is_visible(); }
+// Returns the delay until the next poll. A failed poll keeps the current cards;
+// they still hide on their own at expiry.
+static uint32_t notice_poll(void)
+{
+    auto *list = static_cast<notice::List *>(heap_caps_malloc(sizeof(notice::List), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!list) return NOTICE_POLL_MS;
+    int result = bridge_fetch_notices(list);
+    if (result > 0 && lvgl_port_lock(-1)) {
+        ui_notice_apply(list);
+        lvgl_port_unlock();
+    }
+    memset(list, 0, sizeof(*list));
+    heap_caps_free(list);
+    return result < 0 ? NOTICE_UNSUPPORTED_POLL_MS : NOTICE_POLL_MS;
+}
+
 static void network_task(void *param)
 {
     // Wait for LVGL to render first frame
@@ -637,6 +661,7 @@ static void network_task(void *param)
     uint32_t bridge_elapsed = BRIDGE_UPDATE_INTERVAL_MS; // trigger immediately
     uint32_t ota_elapsed = OTA_CHECK_INTERVAL_MS;        // trigger immediately
     uint32_t sync_elapsed = 10000;                       // report immediately
+    uint32_t notice_elapsed = 0, notice_interval = 0;    // poll immediately
     bool cal_initial = true;
     bool app_validated = false;
     for (;;) {
@@ -793,6 +818,11 @@ static void network_task(void *param)
         // Refresh the selected date without changing UI navigation or adding a task.
         bridge_refresh_calendar_if_due();
 
+        if (notice_elapsed >= notice_interval && wifi_is_connected()) {
+            notice_interval = notice_poll();
+            notice_elapsed = 0;
+        }
+
         // Periodic OTA check
         if (ota_elapsed >= OTA_CHECK_INTERVAL_MS) {
             ota_managed_poll();
@@ -817,6 +847,7 @@ static void network_task(void *param)
         bridge_elapsed += elapsed;
         ota_elapsed += elapsed;
         sync_elapsed += elapsed;
+        notice_elapsed += elapsed;
     }
 }
 
@@ -891,6 +922,7 @@ extern "C" void app_main(void)
     if (lvgl_port_lock(-1)) {
         ui_dashboard_create();
         photo_frame_ui_init();
+        ui_notice_create(notice_now_ms, notice_suppressed, ui_dashboard_set_notice_urgent);
         lvgl_port_unlock();
     }
 

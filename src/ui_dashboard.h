@@ -7,6 +7,8 @@
 void ui_dashboard_create(void);
 // Call only while holding the LVGL lock.
 void ui_dashboard_set_voice_active(bool active);
+// An urgent notice card keeps the screen on, except during night hours.
+void ui_dashboard_set_notice_urgent(bool urgent);
 // Call only while holding the LVGL lock.
 void ui_dashboard_open_settings(void);
 void ui_dashboard_hide_sensitive(void);

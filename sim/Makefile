@@ -292,6 +292,15 @@ $(BUILD)/voice_overlay_test: $(BUILD)/voice_overlay_test.o $(BUILD)/ui_voice.o $
 test-voice-overlay: $(BUILD)/voice_overlay_test
 	./$(BUILD)/voice_overlay_test
 
+$(BUILD)/notice_test: notice_test.cpp $(SRC_DIR)/notice_model.cpp $(SRC_DIR)/notice_model.h $(SRC_DIR)/ui_notice.cpp $(SRC_DIR)/ui_notice.h $(BUILD)/ui_strings.o $(FONT_OBJS) $(LVGL_OBJS) $(CJSON_OBJ)
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) notice_test.cpp $(SRC_DIR)/notice_model.cpp $(SRC_DIR)/ui_notice.cpp $(BUILD)/ui_strings.o $(FONT_OBJS) $(LVGL_OBJS) $(CJSON_OBJ) -o $@ -lm -lpthread
+
+test-notice: $(BUILD)/notice_test
+	./$(BUILD)/notice_test
+
+.PHONY: test-notice
+
 $(BUILD)/ui_voice_pair.o: $(SRC_DIR)/ui_voice_pair.cpp $(SRC_DIR)/ui_voice_pair.h $(SRC_DIR)/ui_strings.h
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
