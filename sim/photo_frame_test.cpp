@@ -241,6 +241,77 @@ static void test_paused_photo_redraw(const web_preferences_t &prefs) {
   lv_obj_clear_flag(tileview, LV_OBJ_FLAG_HIDDEN);
   unsetenv("HOMEDASH_SIM_FIXED_CLOCK");
 }
+static void test_info_v4(const web_preferences_t &prefs) {
+  detach();
+  assert(allocate_buffers());
+  memset(buffers[0], 0, PHOTO_FRAME_BYTES);
+  web_photos_enabled = true; busy = false; reset_job(photo_state()->job);
+  photo_state()->manifest = {}; strcpy(photo_state()->manifest.state, "ready");
+  photo_state()->manifest.scene_context_version = 3; photo_state()->manifest.overlay_context_version = 2;
+  photo_state()->manifest.info_context_version = 4; photo_state()->manifest.count = 1;
+  memset(photo_state()->manifest.frames[0].id, 'e', 64);
+  strcpy(photo_state()->manifest.frames[0].taken, "2023-12-07"); strcpy(photo_state()->manifest.frames[0].place, "Belgrade");
+  manifest_ready = true; protocol_negotiated = true; last_ready = last_poll = now();
+  publish(0, photo_state()->manifest.frames[0].id);
+  photo_frame_confirm_timezone(prefs.timezone, prefs.posix_timezone);
+  setenv("HOMEDASH_SIM_FIXED_CLOCK", "1796665200", 1);  // 2026-12-07
+  context_poll = 0; tick(nullptr);
+  assert(busy && photo_state()->job.kind == CONTEXT && photo_state()->job.version == 4);
+  photo_context &c = photo_state()->job.context; c = {};
+  c.version = 4; c.server_time = 1796665200; c.clock_enabled = true;
+  strcpy(c.locale, "en"); strcpy(c.clock_format, "24h"); strcpy(c.timezone, prefs.timezone);
+  c.weather = {true, true, true, 4, 3, -1, 6, "Cloudy", 1796667000};
+  c.event = {}; c.event.valid = true; strcpy(c.event.title, "Training");
+  c.event.start = 1796665200 + 50 * 60; c.event.end = c.event.start + 3600; c.event.expires_at = 1796665500;
+  photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  // Data only: no raster download is ever scheduled for v4.
+  assert(!busy || photo_state()->job.kind != CARD);
+  assert(context_known && info_panel && !lv_obj_has_flag(info_panel, LV_OBJ_FLAG_HIDDEN));
+  assert(!lv_obj_has_flag(info_weather, LV_OBJ_FLAG_HIDDEN) && !strcmp(lv_label_get_text(info_weather_text), "4° · Cloudy"));
+  assert(!strcmp(lv_label_get_text(info_weather_range), "-1° / 6°"));
+  assert(!lv_obj_has_flag(info_event, LV_OBJ_FLAG_HIDDEN) && !strcmp(lv_label_get_text(info_event_status), "in 50 min"));
+  assert(strstr(lv_label_get_text(info_event_text), "Training") && lv_obj_has_flag(info_event_note, LV_OBJ_FLAG_HIDDEN));
+  assert(!strcmp(lv_label_get_text(info_badge), "3 years ago") && !strcmp(lv_label_get_text(info_caption_text), "December 7, 2023 · Belgrade"));
+  assert(!lv_obj_has_flag(info_caption, LV_OBJ_FLAG_HIDDEN) && !clock_panel && !clock_label);
+  // Tap-to-hide covers the block and the caption.
+  set_info_hidden(true); tick(nullptr);
+  assert(lv_obj_has_flag(info_panel, LV_OBJ_FLAG_HIDDEN) && lv_obj_has_flag(info_caption, LV_OBJ_FLAG_HIDDEN));
+  set_info_hidden(false); tick(nullptr);
+  assert(!lv_obj_has_flag(info_panel, LV_OBJ_FLAG_HIDDEN) && !lv_obj_has_flag(info_caption, LV_OBJ_FLAG_HIDDEN));
+  // An expired event stays through the grace period and asks for a replacement early.
+  if (busy) { photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
+  fake_seconds += 301; context_poll = context_requested = esp_timer_get_time() / 1000000 - 30; tick(nullptr);
+  assert(!lv_obj_has_flag(info_event, LV_OBJ_FLAG_HIDDEN));
+  // The manifest poll may win this tick; the context request follows next.
+  if (busy && photo_state()->job.kind == MANIFEST) { photo_state()->job.result = PHOTO_CANCELLED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
+  assert(busy && photo_state()->job.kind == CONTEXT);
+  photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  fake_seconds += kCardStaleGraceS; tick(nullptr);
+  assert(lv_obj_has_flag(info_event, LV_OBJ_FLAG_HIDDEN) && !lv_obj_has_flag(info_weather, LV_OBJ_FLAG_HIDDEN));
+  // Another locale and no caption data: strings follow the context locale.
+  if (busy) { photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
+  photo_state()->manifest.frames[0].taken[0] = photo_state()->manifest.frames[0].place[0] = 0;
+  context_poll = 0; tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT);
+  photo_context &d = photo_state()->job.context; d = {};
+  d.version = 4; d.server_time = 1796665200 + 1000; d.clock_enabled = false;
+  strcpy(d.locale, "ru"); strcpy(d.clock_format, "24h"); strcpy(d.timezone, prefs.timezone);
+  d.event.valid = true; strcpy(d.event.title, "Тренировка"); d.event.partial = true;
+  d.event.start = 1796665200 - 600; d.event.end = 1796665200 + 1200; d.event.expires_at = d.server_time + 300;
+  photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(lv_obj_has_flag(info_top, LV_OBJ_FLAG_HIDDEN) && lv_obj_has_flag(info_divider, LV_OBJ_FLAG_HIDDEN));
+  assert(lv_obj_has_flag(info_weather, LV_OBJ_FLAG_HIDDEN) && !strcmp(lv_label_get_text(info_event_status), "идёт · ещё 20 мин"));
+  assert(!lv_obj_has_flag(info_event_note, LV_OBJ_FLAG_HIDDEN) && !strcmp(lv_label_get_text(info_event_note), "По доступным календарям"));
+  assert(lv_obj_has_flag(info_caption, LV_OBJ_FLAG_HIDDEN));
+  // Bridge without v4 keeps the v3 scene.
+  photo_state()->manifest.info_context_version = 0;
+  if (busy) { photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
+  context_poll = 0; tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT && photo_state()->job.version == 3);
+  photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  unsetenv("HOMEDASH_SIM_FIXED_CLOCK");
+  detach();
+  std::puts("PASS: info context v4 block, caption, grace expiry, hide toggle and v3 fallback");
+}
+
 int main() {
   lv_init();
   lv_display_create(1024, 600);
@@ -995,6 +1066,7 @@ int main() {
   assert(manifest_ready && busy && (photo_state()->job.kind == FRAME || photo_state()->job.kind == CONTEXT));
   if (busy) { photo_state()->job.result = PHOTO_CANCELLED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
   photo_frame_touch(true); photo_frame_touch(false);
+  test_info_v4(clock_prefs);
   test_paused_photo_redraw(clock_prefs);
   std::puts("PASS: idle, gestures, stale completion, reader, failure recovery, "
             "slide scheduling, disabled state, OTA acknowledgement and manual button");

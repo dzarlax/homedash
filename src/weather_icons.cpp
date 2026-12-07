@@ -95,9 +95,9 @@ static void draw_fog_lines(lv_layer_t *layer)
     }
 }
 
-void weather_icon_draw(lv_obj_t *canvas, int weather_code, lv_color_t background)
+void weather_icon_draw(lv_obj_t *canvas, int weather_code, lv_color_t background, lv_opa_t bg_opa)
 {
-    lv_canvas_fill_bg(canvas, background, LV_OPA_COVER);
+    lv_canvas_fill_bg(canvas, background, bg_opa);
 
     lv_layer_t layer;
     lv_canvas_init_layer(canvas, &layer);

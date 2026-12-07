@@ -239,6 +239,11 @@ static const entry_t STRINGS[] = {
     {"идёт · до %02d:%02d", "now · until %02d:%02d", "u toku · do %02d:%02d"},
     {"через %d мин", "in %d min", "za %d min"},
     {"через %d ч %02d мин", "in %d h %02d min", "za %d h %02d min"},
+    {"завтра", "tomorrow", "sutra"},
+    {"По доступным календарям", "From available calendars", "Iz dostupnih kalendara"},
+    {"%d год назад", "%d year ago", "pre %d godinu"},
+    {"%d года назад", "%d years ago", "pre %d godine"},
+    {"%d лет назад", "%d years ago", "pre %d godina"},
     {"свободно после %02d:%02d", "free after %02d:%02d", "slobodno posle %02d:%02d"},
     {"ПОГОДА", "WEATHER", "VREME"},
 };
@@ -281,14 +286,27 @@ void ui_strings_set_locale(const char *locale)
 
 const char *ui_strings_locale(void) { return LOCALES[active]; }
 
-const char *ui_text(const char *russian)
+static int locale_index(const char *locale)
+{
+    return locale && !std::strcmp(locale, "en") ? 1 : locale && !std::strcmp(locale, "sr-Latn") ? 2 : 0;
+}
+
+static const char *text_at(int index, const char *russian)
 {
     if (!russian) return "";
     for (const auto &item : STRINGS) {
         if (!std::strcmp(russian, item.ru) || !std::strcmp(russian, item.en) || !std::strcmp(russian, item.sr))
-            return active == 0 ? item.ru : active == 1 ? item.en : item.sr;
+            return index == 0 ? item.ru : index == 1 ? item.en : item.sr;
     }
     return russian;
+}
+
+const char *ui_text(const char *russian) { return text_at(active, russian); }
+const char *ui_text_in(const char *locale, const char *russian) { return text_at(locale_index(locale), russian); }
+
+const char *ui_month_name_full_in(const char *locale, int month)
+{
+    return month >= 0 && month < 12 ? MONTHS_FULL[locale_index(locale)][month] : "";
 }
 
 const char *ui_day_name(int day)
@@ -311,11 +329,17 @@ const char *ui_day_name_full(int day)
     return day >= 0 && day < 7 ? DAYS_FULL[active][day] : "";
 }
 
-void ui_format_day_month(char *buf, size_t size, int month, int day)
+static void format_day_month_at(int index, char *buf, size_t size, int month, int day)
 {
     if (!buf || !size) return;
     if (month < 0 || month > 11) { buf[0] = 0; return; }
-    if (active == 0) std::snprintf(buf, size, "%d %s", day, MONTHS_GENITIVE_RU[month]);
-    else if (active == 1) std::snprintf(buf, size, "%s %d", MONTHS_FULL[1][month], day);
+    if (index == 0) std::snprintf(buf, size, "%d %s", day, MONTHS_GENITIVE_RU[month]);
+    else if (index == 1) std::snprintf(buf, size, "%s %d", MONTHS_FULL[1][month], day);
     else std::snprintf(buf, size, "%d. %s", day, MONTHS_FULL[2][month]);
+}
+
+void ui_format_day_month(char *buf, size_t size, int month, int day) { format_day_month_at(active, buf, size, month, day); }
+void ui_format_day_month_in(const char *locale, char *buf, size_t size, int month, int day)
+{
+    format_day_month_at(locale_index(locale), buf, size, month, day);
 }

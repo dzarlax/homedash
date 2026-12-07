@@ -3,6 +3,7 @@
 #include "photo_frame_client.h"
 #include "ui_dashboard.h"
 #include "ui_strings.h"
+#include "weather_icons.h"
 #ifndef SIMULATOR
 #include "lvgl_port.h"
 #else
@@ -136,6 +137,19 @@ static char confirmed_timezone[40] = {}, confirmed_posix_timezone[48] = {};
 static lv_obj_t *clock_label = nullptr, *date_label = nullptr, *clock_panel = nullptr;
 static lv_obj_t *clock_shadow[4] = {}, *date_shadow[4] = {};
 static int last_minute = -1;
+static constexpr int kInfoMargin = 24, kInfoMinWidth = 432, kInfoMaxWidth = 600;
+static constexpr uint32_t kInfoAccent = 0xE8B26A, kInfoInk = 0x14181C;
+static constexpr lv_opa_t kInfoMutedOpa = 166;
+static lv_obj_t *info_panel = nullptr, *info_top = nullptr, *info_clock = nullptr, *info_weekday = nullptr, *info_day = nullptr,
+                *info_divider = nullptr, *info_weather = nullptr, *info_weather_icon = nullptr, *info_weather_text = nullptr,
+                *info_weather_range = nullptr, *info_event = nullptr, *info_event_text = nullptr, *info_event_status = nullptr,
+                *info_event_note = nullptr, *info_caption = nullptr, *info_badge = nullptr, *info_caption_box = nullptr,
+                *info_caption_text = nullptr;
+static uint8_t *info_icon_pixels = nullptr;
+static int info_icon_code = -1, info_width_key = -1;
+
+static void render_info();
+static void clear_info();
 static const char *months[][12] = {{"января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"},{"January","February","March","April","May","June","July","August","September","October","November","December"},{"januar","februar","mart","april","maj","jun","jul","avgust","septembar","oktobar","novembar","decembar"}};
 static const char *days[][7] = {{"воскресенье","понедельник","вторник","среда","четверг","пятница","суббота"},{"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"},{"nedelja","ponedeljak","utorak","sreda","četvrtak","petak","subota"}};
 static int language_index(const char *locale) { return !strcmp(locale,"en") ? 1 : !strcmp(locale,"sr-Latn") ? 2 : 0; }
@@ -202,6 +216,7 @@ static void clear_context() {
   if (clock_panel) lv_obj_delete(clock_panel);
   clock_panel = nullptr;
   clock_label = date_label = nullptr; last_minute = -1; context_known = false; photo_state()->context = {};
+  clear_info();
 }
 static void render_clock();
 static void set_info_hidden(bool hidden) {
@@ -214,6 +229,9 @@ static void set_info_hidden(bool hidden) {
                          date_shadow[0], date_shadow[1], date_shadow[2], date_shadow[3]};
   if (hidden) {
     for (lv_obj_t *object : objects) photo_set_visible(object, false);
+    photo_set_visible(info_panel, false); photo_set_visible(info_caption, false);
+  } else if (photo_state()->context.version == 4) {
+    render_info();
   } else {
     render_clock(); // Recheck time and timezone before revealing the clock.
   }
@@ -385,6 +403,265 @@ static void render_clock() {
   photo_set_text(clock_label, buf); for (auto *label : clock_shadow) photo_set_text(label, buf);
   format_date(buf, sizeof(buf), language_index(photo_state()->context.locale), t.tm_mday, t.tm_wday, t.tm_mon);
   photo_set_text(date_label, buf); for (auto *label : date_shadow) photo_set_text(label, buf);
+}
+
+// ---- Info context v4: one native glass block bottom-left plus a photo caption.
+static void info_style_glass(lv_obj_t *o, int radius) {
+  lv_obj_set_style_bg_color(o, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(o, 69, 0);
+  lv_obj_set_style_border_color(o, lv_color_hex(0xffffff), 0);
+  lv_obj_set_style_border_opa(o, 82, 0);
+  lv_obj_set_style_border_width(o, 1, 0);
+  lv_obj_set_style_radius(o, radius, 0);
+}
+static lv_obj_t *info_box(lv_obj_t *parent, lv_flex_flow_t flow, int gap) {
+  lv_obj_t *o = lv_obj_create(parent); lv_obj_remove_style_all(o);
+  lv_obj_set_size(o, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+  lv_obj_set_flex_flow(o, flow);
+  lv_obj_set_flex_align(o, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+  lv_obj_set_style_pad_gap(o, gap, 0);
+  lv_obj_clear_flag(o, LV_OBJ_FLAG_SCROLLABLE); lv_obj_clear_flag(o, LV_OBJ_FLAG_CLICKABLE);
+  return o;
+}
+static lv_obj_t *info_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color, lv_opa_t opa = LV_OPA_COVER) {
+  lv_obj_t *l = lv_label_create(parent);
+  lv_obj_set_style_text_font(l, font, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+  lv_obj_set_style_text_opa(l, opa, 0);
+  lv_label_set_text(l, "");
+  return l;
+}
+static void clear_info() {
+  if (info_weather_icon) lv_image_cache_drop(lv_canvas_get_image(info_weather_icon));
+  if (info_panel) lv_obj_delete(info_panel);
+  if (info_caption) lv_obj_delete(info_caption);
+  if (info_icon_pixels) heap_caps_free(info_icon_pixels);
+  info_panel = info_top = info_clock = info_weekday = info_day = info_divider = info_weather = info_weather_icon = nullptr;
+  info_weather_text = info_weather_range = info_event = info_event_text = info_event_status = info_event_note = nullptr;
+  info_caption = info_badge = info_caption_box = info_caption_text = nullptr;
+  info_icon_pixels = nullptr; info_icon_code = -1; info_width_key = -1;
+}
+static void create_info() {
+  if (info_panel || !overlay) return;
+  info_panel = info_box(overlay, LV_FLEX_FLOW_COLUMN, 10);
+  info_style_glass(info_panel, 16);
+  // START, not END: content-sized flex ignores children placed above the top edge.
+  lv_obj_set_flex_align(info_panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+  lv_obj_set_style_pad_top(info_panel, 14, 0); lv_obj_set_style_pad_bottom(info_panel, 16, 0);
+  lv_obj_set_style_pad_hor(info_panel, 22, 0);
+  lv_obj_align(info_panel, LV_ALIGN_BOTTOM_LEFT, kInfoMargin, -kInfoMargin);
+
+  info_top = info_box(info_panel, LV_FLEX_FLOW_ROW, 16);
+  info_clock = info_label(info_top, &font_photo_clock_80, 0xffffff);
+  lv_obj_t *date = info_box(info_top, LV_FLEX_FLOW_COLUMN, 2);
+  lv_obj_set_flex_align(date, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+  info_weekday = info_label(date, &font_montserrat_16_cyr, 0xffffff, 209);
+  info_day = info_label(date, &font_montserrat_16_cyr, 0xffffff, 209);
+
+  info_divider = lv_obj_create(info_panel); lv_obj_remove_style_all(info_divider);
+  lv_obj_set_size(info_divider, lv_pct(100), 1);
+  lv_obj_set_style_bg_color(info_divider, lv_color_hex(0xffffff), 0);
+  lv_obj_set_style_bg_opa(info_divider, 46, 0);
+
+  info_weather = info_box(info_panel, LV_FLEX_FLOW_ROW, 10);
+  info_icon_pixels = (uint8_t *)heap_caps_malloc(48 * 48 * 4, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (info_icon_pixels) {
+    info_weather_icon = lv_canvas_create(info_weather);
+    lv_canvas_set_buffer(info_weather_icon, info_icon_pixels, 48, 48, LV_COLOR_FORMAT_ARGB8888);
+    lv_obj_set_size(info_weather_icon, 30, 30);
+    lv_image_set_inner_align(info_weather_icon, LV_IMAGE_ALIGN_STRETCH);
+  }
+  info_weather_text = info_label(info_weather, &font_montserrat_16_cyr, 0xffffff);
+  info_weather_range = info_label(info_weather, &font_montserrat_16_cyr, 0xffffff, kInfoMutedOpa);
+
+  info_event = info_box(info_panel, LV_FLEX_FLOW_ROW, 10);
+  lv_obj_set_width(info_event, lv_pct(100));
+  lv_obj_t *dot = lv_obj_create(info_event); lv_obj_remove_style_all(dot);
+  lv_obj_set_size(dot, 10, 10);
+  lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
+  lv_obj_set_style_bg_color(dot, lv_color_hex(kInfoAccent), 0);
+  lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
+  lv_obj_set_style_margin_hor(dot, 8, 0);
+  info_event_text = info_label(info_event, &font_montserrat_16_cyr, 0xffffff);
+  lv_obj_set_flex_grow(info_event_text, 1);
+  lv_label_set_long_mode(info_event_text, LV_LABEL_LONG_DOT);
+  lv_obj_set_height(info_event_text, lv_font_get_line_height(&font_montserrat_16_cyr));
+  info_event_status = info_label(info_event, &font_montserrat_16_cyr, kInfoAccent);
+  info_event_note = info_label(info_panel, &font_montserrat_16_cyr, 0xffffff, kInfoMutedOpa);
+
+  info_caption = info_box(overlay, LV_FLEX_FLOW_COLUMN, 6);
+  lv_obj_set_flex_align(info_caption, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_END);
+  lv_obj_align(info_caption, LV_ALIGN_BOTTOM_RIGHT, -kInfoMargin, -kInfoMargin);
+  info_badge = info_label(info_caption, &font_montserrat_16_cyr, kInfoInk);
+  lv_obj_set_style_bg_color(info_badge, lv_color_hex(kInfoAccent), 0);
+  lv_obj_set_style_bg_opa(info_badge, LV_OPA_COVER, 0);
+  lv_obj_set_style_radius(info_badge, 12, 0);
+  lv_obj_set_style_pad_ver(info_badge, 4, 0); lv_obj_set_style_pad_hor(info_badge, 12, 0);
+  info_caption_box = info_box(info_caption, LV_FLEX_FLOW_ROW, 0);
+  info_style_glass(info_caption_box, 12);
+  lv_obj_set_style_pad_ver(info_caption_box, 6, 0); lv_obj_set_style_pad_hor(info_caption_box, 12, 0);
+  info_caption_text = info_label(info_caption_box, &font_montserrat_16_cyr, 0xffffff);
+}
+static void info_day_text(char *buf, size_t cap, int language, int day, int month) {
+  if (language == 1) snprintf(buf, cap, "%s %d", months[1][month], day);
+  else if (language == 2) snprintf(buf, cap, "%d. %s", day, months[2][month]);
+  else snprintf(buf, cap, "%d %s", day, months[0][month]);
+}
+// Panel width fits the widest clock and date of the locale, so it never jumps.
+static void info_fit_width(int language, bool twelve) {
+  int key = language * 2 + (twelve ? 1 : 0);
+  if (key == info_width_key) return;
+  static int cached[6] = {};
+  if (!cached[key]) {
+    char buf[64]; lv_point_t size; int clock_w = 0, date_w = 0;
+    for (int minute = 0; minute < 1440; minute += 1) {
+      format_time(buf, sizeof(buf), minute / 60, minute % 60, twelve);
+      lv_text_get_size(&size, buf, &font_photo_clock_80, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+      if (size.x > clock_w) clock_w = size.x;
+    }
+    for (int i = 0; i < 7; ++i) {
+      lv_text_get_size(&size, days[language][i], &font_montserrat_16_cyr, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+      if (size.x > date_w) date_w = size.x;
+    }
+    for (int m = 0; m < 12; ++m) {
+      info_day_text(buf, sizeof(buf), language, 28, m);
+      lv_text_get_size(&size, buf, &font_montserrat_16_cyr, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+      if (size.x > date_w) date_w = size.x;
+    }
+    int width = 44 + clock_w + 16 + date_w + 8;
+    cached[key] = width < kInfoMinWidth ? kInfoMinWidth : width > kInfoMaxWidth ? kInfoMaxWidth : width;
+  }
+  info_width_key = key;
+  lv_obj_set_width(info_panel, cached[key]);
+}
+// Russian and Serbian share the 1 / 2-4 / 5+ plural rule; English has two forms.
+static int info_plural(const char *locale, int n) {
+  if (!strcmp(locale, "en")) return n == 1 ? 0 : 2;
+  int tens = n % 100, ones = n % 10;
+  if (tens >= 11 && tens <= 14) return 2;
+  return ones == 1 ? 0 : ones >= 2 && ones <= 4 ? 1 : 2;
+}
+static bool info_all_day(const photo_info_event &e) {
+  if ((e.end - e.start) % 86400) return false;
+  time_t start = (time_t)e.start; struct tm t = {};
+  return localtime_r(&start, &t) && t.tm_hour == 0 && t.tm_min == 0;
+}
+static void info_event_texts(const photo_info_event &e, time_t wall, const struct tm &today, char *line, size_t line_cap, char *status, size_t status_cap) {
+  const bool twelve = !strcmp(photo_state()->context.clock_format, "12h");
+  const char *L = photo_state()->context.locale;
+  time_t start = (time_t)e.start, end = (time_t)e.end; struct tm st = {}, et = {};
+  localtime_r(&start, &st); localtime_r(&end, &et);
+  const bool all_day = info_all_day(e);
+  if (all_day) snprintf(line, line_cap, "%s", e.title);
+  else { char hm[16]; format_time(hm, sizeof(hm), st.tm_hour, st.tm_min, twelve); snprintf(line, line_cap, "%s %s", hm, e.title); }
+  status[0] = 0;
+  if (e.start <= wall) {
+    if (all_day) snprintf(status, status_cap, "%s", ui_text_in(L, "Весь день"));
+    else {
+      int left = (int)((e.end - wall + 59) / 60);
+      if (left < 60) snprintf(status, status_cap, ui_text_in(L, "идёт · ещё %d мин"), left);
+      else snprintf(status, status_cap, ui_text_in(L, "идёт · до %02d:%02d"), et.tm_hour, et.tm_min);
+    }
+    return;
+  }
+  bool same_day = st.tm_year == today.tm_year && st.tm_yday == today.tm_yday;
+  if (!same_day) { snprintf(status, status_cap, "%s", ui_text_in(L, "завтра")); return; }
+  int mins = (int)((e.start - wall + 59) / 60);
+  if (mins < 60) snprintf(status, status_cap, ui_text_in(L, "через %d мин"), mins);
+  else snprintf(status, status_cap, ui_text_in(L, "через %d ч %02d мин"), mins / 60, mins % 60);
+}
+static const photo_frame_entry *shown_entry() {
+  for (int i = 0; i < photo_state()->manifest.count; ++i)
+    if (!strcmp(photo_state()->manifest.frames[i].id, shown_id)) return &photo_state()->manifest.frames[i];
+  return nullptr;
+}
+// "Август 2024 · Durmitor"; on this calendar day (±3 days) in an earlier year
+// the exact date is shown and the badge says how many years ago.
+static void render_caption(const struct tm &today) {
+  const photo_frame_entry *f = shown_entry();
+  const char *L = photo_state()->context.locale;
+  char text[128] = {}, badge[48] = {};
+  if (f && (f->taken[0] || f->place[0])) {
+    int y = 0, m = 0, d = 0;
+    if (f->taken[0] && sscanf(f->taken, "%4d-%2d-%2d", &y, &m, &d) == 3) {
+      struct tm then = {}; then.tm_year = today.tm_year; then.tm_mon = m - 1; then.tm_mday = d; then.tm_hour = 12;
+      struct tm now_noon = today; now_noon.tm_hour = 12; now_noon.tm_min = now_noon.tm_sec = 0;
+      double diff = difftime(mktime(&then), mktime(&now_noon)) / 86400.0;
+      int years = today.tm_year + 1900 - y;
+      if (years >= 1 && diff > -3.5 && diff < 3.5) {
+        static const char *forms[] = {"%d год назад", "%d года назад", "%d лет назад"};
+        snprintf(badge, sizeof(badge), ui_text_in(L, forms[info_plural(L, years)]), years);
+        char day[48]; ui_format_day_month_in(L, day, sizeof(day), m - 1, d);
+        if (!strcmp(L, "en")) snprintf(text, sizeof(text), "%s, %d", day, y);
+        else if (!strcmp(L, "sr-Latn")) snprintf(text, sizeof(text), "%s %d.", day, y);
+        else snprintf(text, sizeof(text), "%s %d", day, y);
+      } else if (years >= 0) {
+        snprintf(text, sizeof(text), "%s %d", ui_month_name_full_in(L, m - 1), y);
+        if (text[0] >= 'a' && text[0] <= 'z') text[0] = (char)(text[0] - 'a' + 'A'); // "Jul 2019" starts the caption
+      }
+    }
+    if (f->place[0]) {
+      size_t used = strlen(text);
+      snprintf(text + used, sizeof(text) - used, "%s%s", used ? " · " : "", f->place);
+    }
+  }
+  photo_set_text(info_badge, badge);
+  photo_set_text(info_caption_text, text);
+  photo_set_visible(info_badge, badge[0] != 0);
+  photo_set_visible(info_caption_box, text[0] != 0);
+  photo_set_visible(info_caption, !info_hidden && text[0] != 0);
+}
+static void render_info() {
+  if (!overlay || !context_known || photo_state()->context.version != 4) { photo_set_visible(info_panel, false); photo_set_visible(info_caption, false); return; }
+  time_t wall = time(nullptr);
+#ifdef SIMULATOR
+  const char *fixed_clock = getenv("HOMEDASH_SIM_FIXED_CLOCK");
+  if (fixed_clock) wall = (time_t)strtoll(fixed_clock, nullptr, 10);
+#endif
+  struct tm t = {};
+  const photo_context &c = photo_state()->context;
+  // Event times and the clock are local: show nothing until the timezone the
+  // Bridge uses is the one this device applies.
+  bool time_ok = wall >= 1577836800 && localtime_r(&wall, &t) && ui_dashboard_timezone_matches(c.timezone, confirmed_posix_timezone) && !strcmp(confirmed_timezone, c.timezone);
+  if (!time_ok) { photo_set_visible(info_panel, false); photo_set_visible(info_caption, false); return; }
+  create_info();
+  if (!info_panel) return;
+  const int64_t server_s = server_now();
+  const bool show_weather = c.weather.valid && server_s - c.weather.expires_at < kCardStaleGraceS;
+  const bool show_event = c.event.valid && server_s - c.event.expires_at < kCardStaleGraceS && wall < c.event.end;
+  const bool twelve = !strcmp(c.clock_format, "12h");
+  const int language = language_index(c.locale);
+  info_fit_width(language, twelve);
+  char buf[160], status[48];
+  format_time(buf, sizeof(buf), t.tm_hour, t.tm_min, twelve); photo_set_text(info_clock, buf);
+  photo_set_text(info_weekday, days[language][t.tm_wday]);
+  info_day_text(buf, sizeof(buf), language, t.tm_mday, t.tm_mon); photo_set_text(info_day, buf);
+  photo_set_visible(info_top, c.clock_enabled);
+  photo_set_visible(info_divider, c.clock_enabled && (show_weather || show_event));
+  if (show_weather) {
+    if (info_weather_icon && info_icon_code != c.weather.code) {
+      weather_icon_draw(info_weather_icon, c.weather.code, lv_color_hex(0x000000), LV_OPA_TRANSP);
+      info_icon_code = c.weather.code;
+    }
+    if (c.weather.condition[0]) snprintf(buf, sizeof(buf), "%d° · %s", c.weather.temp, c.weather.condition);
+    else snprintf(buf, sizeof(buf), "%d°", c.weather.temp);
+    photo_set_text(info_weather_text, buf);
+    if (c.weather.has_range) snprintf(buf, sizeof(buf), "%d° / %d°", c.weather.min, c.weather.max); else buf[0] = 0;
+    photo_set_text(info_weather_range, buf);
+    photo_set_visible(info_weather_range, buf[0] != 0);
+  }
+  photo_set_visible(info_weather, show_weather);
+  if (show_event) {
+    info_event_texts(c.event, wall, t, buf, sizeof(buf), status, sizeof(status));
+    photo_set_text(info_event_text, buf);
+    photo_set_text(info_event_status, status);
+    photo_set_visible(info_event_status, status[0] != 0);
+    photo_set_text(info_event_note, ui_text_in(c.locale, "По доступным календарям"));
+  }
+  photo_set_visible(info_event, show_event);
+  photo_set_visible(info_event_note, show_event && c.event.partial);
+  photo_set_visible(info_panel, !info_hidden && (c.clock_enabled || show_weather || show_event));
+  render_caption(t);
 }
 
 // UI-owned override; cleared by the next physical touch or OTA handoff.
@@ -564,7 +841,7 @@ static bool submit(job_kind kind, int index, const photo_frame_entry *entry, con
   photo_state()->job.generation = epoch.load();
   photo_state()->job.request_start_us = esp_timer_get_time();
   photo_state()->job.buffer = index;
-  photo_state()->job.version = photo_state()->manifest.scene_context_version == 3 ? 3 : photo_state()->manifest.overlay_context_version == 2 ? 2 : 1;
+  photo_state()->job.version = photo_state()->manifest.scene_context_version == 3 ? (photo_state()->manifest.info_context_version >= 4 ? 4 : 3) : photo_state()->manifest.overlay_context_version == 2 ? 2 : 1;
   if (kind == CONTEXT || kind == CARD) strncpy(photo_state()->job.bound_frame, bound ? bound : shown_id, 64);
   if (entry)
     photo_state()->job.frame = *entry;
@@ -802,8 +1079,8 @@ static void tick(lv_timer_t *) {
                   (manual_target_pending || retry_requested || manual_requested || t - last_touch >= idle_seconds);
   if (pending.ready && (pending.generation != epoch.load() || !frame_in_manifest(pending.id))) discard_pending();
   if (completed && result.generation == epoch.load()) {
-    if (result.kind == CONTEXT && overlay && (result.version == 3 || (shown_in_manifest() && !strcmp(result.bound_frame, shown_id)))) {
-      if (result.result == PHOTO_NOT_FOUND && result.version != 3) clear_context();
+    if (result.kind == CONTEXT && overlay && (result.version >= 3 || (shown_in_manifest() && !strcmp(result.bound_frame, shown_id)))) {
+      if (result.result == PHOTO_NOT_FOUND && result.version < 3) clear_context();
       else if (result.result == PHOTO_OK && overlay) {
         // A delayed response cannot move the estimated server clock backwards.
         int64_t anchor = result.context.server_time + (esp_timer_get_time() - result.request_start_us) / 1000000;
@@ -814,6 +1091,8 @@ static void tick(lv_timer_t *) {
           strcmp(photo_state()->context.timezone, result.context.timezone) || strcmp(photo_state()->context.tone, result.context.tone);
         photo_state()->context = result.context; context_known = true;
         if (clock_changed) last_minute = -1;
+        // v4 has no rasters; a v3 leftover (Bridge upgraded mid-session) goes.
+        if (photo_state()->context.version == 4) { for (int i = 0; i < 3; ++i) clear_card(i); render_info(); }
         bool present[3] = {};
         for (int i = 0; i < photo_state()->context.count; ++i) {
           int n = slot(photo_state()->context.blocks[i].kind); present[n] = true;
@@ -873,7 +1152,7 @@ static void tick(lv_timer_t *) {
       }
       stale_seconds = m.stale;
       if (!strcmp(m.state, "ready") || m.scene_context_version == 3 || photo_state()->manifest.scene_context_version == 3) {
-        if (photo_state()->manifest.overlay_context_version != m.overlay_context_version || photo_state()->manifest.scene_context_version != m.scene_context_version) { discard_pending(); clear_context(); context_poll = 0; }
+        if (photo_state()->manifest.overlay_context_version != m.overlay_context_version || photo_state()->manifest.scene_context_version != m.scene_context_version || photo_state()->manifest.info_context_version != m.info_context_version) { discard_pending(); clear_context(); context_poll = 0; }
         photo_state()->manifest = m;
       }
       protocol_negotiated = true;
@@ -911,7 +1190,7 @@ static void tick(lv_timer_t *) {
         load_error = overlay != nullptr;
       }
     } else if (result.kind == FRAME && result.result == PHOTO_OK && eligible) {
-      if (result.version == 3) {
+      if (result.version >= 3) {
         pending.ready = true; pending.generation = result.generation; pending.buffer = result.buffer;
         strncpy(pending.id, result.frame.id, 64);
       } else publish(result.buffer, result.frame.id);
@@ -934,6 +1213,12 @@ static void tick(lv_timer_t *) {
       expired = true;
       if (server_s - photo_state()->cards[i].meta.expires_at >= kCardStaleGraceS) clear_card(i);
     }
+    // v4 data follows the same rule: shown through the grace period while the
+    // replacement is requested, then dropped.
+    photo_info_weather &wx = photo_state()->context.weather;
+    photo_info_event &ev = photo_state()->context.event;
+    if (wx.valid && wx.expires_at <= server_s) { expired = true; if (server_s - wx.expires_at >= kCardStaleGraceS) wx.valid = false; }
+    if (ev.valid && ev.expires_at <= server_s) { expired = true; if (server_s - ev.expires_at >= kCardStaleGraceS) ev.valid = false; }
     // Bridge cards live at most a few minutes (an event card also ends at the
     // event start/end). The expired card stays visible; ask for its replacement
     // now instead of waiting for the next 60 s context poll, but never sooner
@@ -943,7 +1228,7 @@ static void tick(lv_timer_t *) {
       const int64_t due = now_s > context_requested + 10 ? now_s : context_requested + 10;
       if (due - 60 < context_poll) context_poll = due - 60;
     }
-    render_clock();
+    if (photo_state()->context.version == 4) render_info(); else render_clock();
   }
   if (info_hidden) set_info_hidden(true);
   maybe_open_photo_controls();

@@ -250,5 +250,47 @@ int main() {
   reset(card); s.length=7; expect("card length",get_card(),PHOTO_FAILED);
   reset(card); s.content_type="text/plain"; expect("card type",get_card(),PHOTO_FAILED);
   reset(card); b.sha256[0] = b.sha256[0]=='a'?'b':'a'; expect("card hash",get_card(),PHOTO_FAILED);
+  {
+    std::string meta_frame = "{\"id\":\""+id+"\",\"sha256\":\""+std::string(64,'b')+"\",\"meta\":{\"taken\":\"2023-12-07\",\"place\":\"Vračar · Đeram\"}}";
+    std::string body = manifest("ready", meta_frame); replace(body, "\"frames\"", "\"scene_context_version\":3,\"info_context_version\":4,\"frames\"");
+    reset(body); expect("manifest with captions", get_manifest(&m), PHOTO_OK);
+    assert_true("caption values", m.info_context_version==4 && !strcmp(m.frames[0].taken,"2023-12-07") && !strcmp(m.frames[0].place,"Vračar · Đeram"));
+    std::string bad = meta_frame; replace(bad, "2023-12-07", "2023-13-07"); replace(bad, "Vračar · Đeram", "x\x01y");
+    reset(manifest("ready", bad)); expect("bad caption is dropped, not fatal", get_manifest(&m), PHOTO_OK);
+    assert_true("bad caption dropped", m.count==1 && !m.frames[0].taken[0] && !m.frames[0].place[0] && m.info_context_version==0);
+    std::string long_place = meta_frame; replace(long_place, "Vračar · Đeram", std::string(49,'p'));
+    reset(manifest("ready", long_place)); expect("long place dropped", get_manifest(&m), PHOTO_OK);
+    assert_true("long place empty, date kept", !m.frames[0].place[0] && !strcmp(m.frames[0].taken,"2023-12-07"));
+  }
+  {
+    std::string weather = "{\"temp\":4,\"code\":3,\"is_day\":true,\"condition\":\"Облачно\",\"min\":-1,\"max\":6,\"expires_at\":1793362600}";
+    std::string event = "{\"title\":\"Тренировка\",\"start\":1793364600,\"end\":1793368200,\"partial\":false,\"expires_at\":1793361900}";
+    auto v4 = [&](const std::string &w, const std::string &e) { return "{\"version\":4,\"revision\":\""+id+"\",\"server_time\":1793361600,\"clock\":{\"enabled\":true,\"locale\":\"ru\",\"timezone\":\"Europe/Belgrade\",\"clock_format\":\"24h\"},\"weather\":"+w+",\"event\":"+e+"}"; };
+    photo_context c4{};
+    auto get_v4 = [&]() { return photo_fetch_context("https://bridge","secret",&c4,cancelled,nullptr,nullptr,4); };
+    reset(v4(weather, event)); expect("v4 valid", get_v4(), PHOTO_OK);
+    assert_true("v4 route", s.url=="https://bridge/api/photo-frame/v4/context");
+    assert_true("v4 values", c4.version==4 && c4.weather.valid && c4.weather.temp==4 && c4.weather.has_range && c4.weather.min==-1 && c4.weather.max==6 && !strcmp(c4.weather.condition,"Облачно") && c4.event.valid && !strcmp(c4.event.title,"Тренировка") && c4.event.start==1793364600 && !c4.event.partial);
+    reset(v4("null", "null")); expect("v4 empty", get_v4(), PHOTO_OK);
+    assert_true("v4 empty values", !c4.weather.valid && !c4.event.valid && c4.clock_enabled);
+    std::string no_range = weather; replace(no_range, ",\"min\":-1,\"max\":6", "");
+    reset(v4(no_range, "null")); expect("v4 weather without range", get_v4(), PHOTO_OK); assert_true("no range", c4.weather.valid && !c4.weather.has_range);
+    struct { const char *name; std::string w, e; } bad[] = {
+      {"v4 half range", [&]{ std::string x=weather; replace(x, ",\"max\":6", ""); return x; }(), "null"},
+      {"v4 weather far expiry", [&]{ std::string x=weather; replace(x, "1793362600", "1793363401"); return x; }(), "null"},
+      {"v4 event far expiry", "null", [&]{ std::string x=event; replace(x, "1793361900", "1793361901"); return x; }()},
+      {"v4 empty title", "null", [&]{ std::string x=event; replace(x, "Тренировка", ""); return x; }()},
+      {"v4 control char title", "null", [&]{ std::string x=event; replace(x, "Тренировка", "a\\u0007b"); return x; }()},
+      {"v4 end before start", "null", [&]{ std::string x=event; replace(x, "1793368200", "1793364600"); return x; }()},
+      {"v4 missing partial", "null", [&]{ std::string x=event; replace(x, ",\"partial\":false", ""); return x; }()},
+      {"v4 bad code", [&]{ std::string x=weather; replace(x, "\"code\":3", "\"code\":100"); return x; }(), "null"},
+    };
+    for (auto &b : bad) { reset(v4(b.w, b.e)); expect(b.name, get_v4(), PHOTO_FAILED); }
+    std::string missing = v4("null", "null"); replace(missing, ",\"event\":null", "");
+    reset(missing); expect("v4 missing event key", get_v4(), PHOTO_FAILED);
+    std::string with_blocks = v4("null", "null"); replace(with_blocks, "\"event\":null", "\"event\":null,\"blocks\":[]");
+    reset(with_blocks); expect("v4 rejects rasters", get_v4(), PHOTO_FAILED);
+    reset(v4(weather, event)); s.cancel_on_final=true; expect("v4 cancelled", get_v4(), PHOTO_CANCELLED);
+  }
   std::printf("%d cases, %d failures\n",cases,failures); return failures?1:0;
 }
