@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <vector>
 #include "action_feedback.h"
+#include "notice_model.h"
 
 #define BRIDGE_MAX_TASKS   8
 #define BRIDGE_MAX_NEWS    5
@@ -184,6 +185,9 @@ bool bridge_copy_data(bridge_data_t *out);
 bool bridge_has_data(void);
 bool bridge_copy_calendar_data(bridge_cal_data_t *out);
 bool bridge_copy_last_error(char *out, size_t out_size);
+// Polls GET /api/notice/v1/current. Returns 1 on success (out filled), 0 on a
+// transient failure, -1 when the Bridge has no notice endpoint (HTTP 404).
+int bridge_fetch_notices(notice::List *out);
 const char *bridge_get_url(void);
 const char *bridge_get_api_key(void);
 

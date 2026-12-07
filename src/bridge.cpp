@@ -540,6 +540,24 @@ bool bridge_fetch_and_update(void)
     return true;
 }
 
+int bridge_fetch_notices(notice::List *out)
+{
+    if (!out || !wifi_is_connected() || !s_bridge_url[0]) return 0;
+    char url[256];
+    snprintf(url, sizeof(url), "%s/api/notice/v1/current", s_bridge_url);
+    http_buf_t resp = {};
+    char err[48] = {};
+    if (!http_get(url, &resp, err, sizeof(err))) {
+        const size_t n = strlen(err);
+        return (n >= 4 && !strcmp(err + n - 4, "/404")) ? -1 : 0;
+    }
+    // Notice text is personal data: parse only, never log the body.
+    const uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
+    bool ok = notice::parse(resp.data, now_ms, out);
+    free(resp.data);
+    return ok ? 1 : 0;
+}
+
 bool bridge_has_data(void)
 {
     if (!ensure_bridge_storage() || !s_data_mutex || !s_data) return false;
