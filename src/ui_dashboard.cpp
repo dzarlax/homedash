@@ -1589,18 +1589,27 @@ static void set_hidden(lv_obj_t *obj, bool hidden)
     else lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
 }
 
-// Chips size to their text, so long all-day titles are shortened here (UTF-8 safe).
-static void copy_chip_text(char *out, size_t size, const char *text, const char *suffix)
+static int text_width(const char *text, const lv_font_t *font)
 {
-    constexpr int kMaxChars = 20;
-    size_t len = 0;
-    int chars = 0;
-    while (text[len] && chars < kMaxChars) {
-        len++;
-        while ((text[len] & 0xC0) == 0x80) len++;
-        chars++;
+    lv_point_t size = {};
+    lv_text_get_size(&size, text, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    return size.x;
+}
+
+// Chips size to their text, so a long all-day title is shortened (on a UTF-8
+// boundary, with "...") until the chip text fits max_px.
+static void copy_chip_text(char *out, size_t size, const char *text, const char *suffix, int max_px)
+{
+    const lv_font_t *font = &font_montserrat_16_cyr;
+    snprintf(out, size, "%s%s", text, suffix);
+    if (text_width(out, font) <= max_px) return;
+    size_t len = strlen(text);
+    while (len > 0) {
+        do { len--; } while (len > 0 && (text[len] & 0xC0) == 0x80);
+        snprintf(out, size, "%.*s...%s", (int)len, text, suffix);
+        if (text_width(out, font) <= max_px) return;
     }
-    snprintf(out, size, "%.*s%s%s", (int)len, text, text[len] ? "..." : "", suffix);
+    snprintf(out, size, "...%s", suffix);
 }
 
 static void set_event_list_top(bool with_all_day)
@@ -1715,6 +1724,19 @@ void ui_dashboard_update_ha_calendar(const bridge_cal_data_t *data)
 
     // All-day events become chips above the list; finished events collapse into one line.
     int all_day = 0, past = 0, last_end = -1;
+    // Split the all-day row between the chips that will be shown so the last
+    // one (with its "+N") always stays inside the 594 px row.
+    int chip_max_px = 0;
+    {
+        int total_all_day = 0;
+        for (int i = 0; i < display_count; i++) total_all_day += data->events[i].all_day ? 1 : 0;
+        const int shown = std::min(total_all_day, DAY_ALLDAY_CHIPS);
+        if (shown > 0) {
+            constexpr int kChipGap = 8, kChipPad = 20;
+            const int label_w = text_width(ui_text("Весь день"), &font_montserrat_16_cyr);
+            chip_max_px = (kDayListWidth - label_w - kChipGap * shown) / shown - kChipPad;
+        }
+    }
     char past_names[160] = "";
     for (int i = 0; i < display_count; i++) {
         const bridge_cal_event_t &ev = data->events[i];
@@ -1726,7 +1748,7 @@ void ui_dashboard_update_ha_calendar(const bridge_cal_data_t *data)
                     for (int j = i + 1; j < display_count; j++) rest += data->events[j].all_day ? 1 : 0;
                     if (rest > 0) snprintf(suffix, sizeof(suffix), " +%d", rest);
                 }
-                copy_chip_text(chip, sizeof(chip), ev.summary, suffix);
+                copy_chip_text(chip, sizeof(chip), ev.summary, suffix, chip_max_px);
                 set_label_if_changed(allday_chips[all_day], chip);
                 set_hidden(allday_chips[all_day], false);
             }

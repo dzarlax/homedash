@@ -75,6 +75,17 @@ int main()
     assert(std::strcmp(text(allday_chips[2]), "Event 2 +2") == 0);
     assert(lv_obj_get_y(events_scroll) > lv_obj_get_y(allday_row));
 
+    // Long all-day titles are shortened so every chip, and the "+N", stays inside the row.
+    for (int i = 0; i < 5; ++i)
+        std::snprintf(data.events[i].summary, sizeof(data.events[i].summary),
+                      "Очень длинное событие на весь день номер %d", i);
+    ui_dashboard_update_ha_calendar(&data);
+    lv_obj_update_layout(lv_screen_active());
+    assert(std::strstr(text(allday_chips[2]), "... +2"));
+    for (lv_obj_t *chip : allday_chips) {
+        assert(lv_obj_get_x(chip) + lv_obj_get_width(chip) <= lv_obj_get_width(allday_row));
+    }
+
     data.count = 2;
     data.events.resize(2);
     data.events[0].all_day = data.events[1].all_day = false;
