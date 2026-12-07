@@ -919,7 +919,17 @@ static void tick(lv_timer_t *) {
   }
   if (completed && result.staging) { heap_caps_free(result.staging); result.staging = nullptr; }
   if (overlay && context_known) {
-    for (int i = 0; i < 3; ++i) if (photo_state()->cards[i].pixels && photo_state()->cards[i].meta.expires_at <= server_now()) clear_card(i);
+    bool expired = false;
+    for (int i = 0; i < 3; ++i) if (photo_state()->cards[i].pixels && photo_state()->cards[i].meta.expires_at <= server_now()) { clear_card(i); expired = true; }
+    // Bridge cards live at most a few minutes (an event card also ends at the
+    // event start/end). Ask for the replacement now instead of leaving the slot
+    // empty until the next 60 s context poll, but never sooner than 10 s after
+    // the previous poll (the poll fires once now - context_poll >= 60).
+    if (expired && context_poll != 0) {
+      const int64_t now_s = esp_timer_get_time() / 1000000;
+      const int64_t due = now_s > context_poll + 10 ? now_s : context_poll + 10;
+      if (due - 60 < context_poll) context_poll = due - 60;
+    }
     render_clock();
   }
   if (info_hidden) set_info_hidden(true);

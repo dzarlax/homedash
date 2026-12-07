@@ -932,7 +932,13 @@ int main() {
   // True TTL expires the card but leaves the local clock present.
   photo_state()->cards[0].meta.expires_at = server_now() + 1; ++fake_seconds; tick(nullptr);
   assert(!photo_state()->cards[0].pixels && clock_panel == clock);
-  context_poll = 0; last_poll = fake_seconds; tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT);
+  // The expiry itself schedules the replacement poll: 10 s after the previous
+  // poll (here it ran 1 s ago), not after the regular 60 s interval.
+  last_poll = fake_seconds; tick(nullptr); assert(!busy || photo_state()->job.kind != CONTEXT);
+  if (busy) { photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
+  fake_seconds += 8; last_poll = fake_seconds; last_ready = fake_seconds; tick(nullptr); assert(!busy || photo_state()->job.kind != CONTEXT);
+  if (busy) { photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
+  fake_seconds += 1; last_poll = fake_seconds; last_ready = fake_seconds; tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT);
   photo_state()->job.context = {}; photo_state()->job.context.version = 3; photo_state()->job.context.server_time = server_now();
   photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
   assert(!photo_state()->cards[0].pixels && !photo_state()->cards[1].pixels && !clock_panel);
