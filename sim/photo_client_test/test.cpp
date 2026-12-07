@@ -1,6 +1,8 @@
 #include "photo_frame_client.h"
 #include "esp_http_client.h"
 #include "web_identity.h"
+#include "esp_heap_caps.h"
+#include <cstdlib>
 #include <openssl/sha.h>
 #include <algorithm>
 #include <cstdio>
@@ -21,6 +23,19 @@ struct scenario {
   bool redirected = false, closed = false, cleaned = false;
 } s;
 static mock_http client;
+static bool fail_allocation = false;
+static size_t fail_allocation_number = 0;
+static size_t live_allocations = 0, allocated_size = 0;
+static std::vector<size_t> allocation_sizes;
+extern "C" void *heap_caps_malloc(size_t size, uint32_t caps) {
+  if (caps != (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) std::abort();
+  allocated_size = size;
+  allocation_sizes.push_back(size);
+  if (fail_allocation || allocation_sizes.size() == fail_allocation_number) return nullptr;
+  void *p = std::malloc(size); if (p) ++live_allocations; return p;
+}
+extern "C" void heap_caps_free(void *p) { if (p) { --live_allocations; std::free(p); } }
+
 static int failures = 0, cases = 0;
 static bool cancelled(void *) { return s.cancel; }
 int64_t esp_timer_get_time() { return s.now; }
@@ -62,12 +77,21 @@ static std::string hex(const unsigned char *data,size_t n) { unsigned char diges
 static const std::string id(64,'a');
 static std::string frame_json() { return "{\"id\":\""+id+"\",\"sha256\":\""+std::string(64,'b')+"\"}"; }
 static std::string manifest(const std::string &state="ready", const std::string &frames=frame_json()) { return "{\"version\":1,\"width\":1024,\"height\":600,\"frame_bytes\":1228800,\"idle_after_s\":30,\"slide_interval_s\":15,\"max_stale_s\":60,\"pixel_format\":\"rgb565le\",\"state\":\""+state+"\",\"generation\":\"g1\",\"frames\":["+frames+"]}"; }
-static void reset(const std::string &body) { s=scenario{}; s.body=body; s.length=body.size(); }
-static photo_result get_manifest(photo_manifest *out) { return photo_fetch_manifest("https://bridge", "secret",out,cancelled,nullptr); }
+static void reset(const std::string &body) { if (live_allocations) std::abort(); fail_allocation=false; fail_allocation_number=0; allocated_size=0; allocation_sizes.clear(); s=scenario{}; s.body=body; s.length=body.size(); }
+static photo_diagnostic manifest_diagnostic;
+static photo_result get_manifest(photo_manifest *out) { return photo_fetch_manifest("https://bridge", "secret",out,cancelled,nullptr,&manifest_diagnostic); }
 static void replace(std::string &str,const std::string &a,const std::string &b) { size_t pos=str.find(a); if(pos==std::string::npos) { std::fprintf(stderr,"bad fixture\n"); std::abort(); } str.replace(pos,a.size(),b); }
 int main() {
   photo_manifest m{};
   reset(manifest()); expect("valid manifest",get_manifest(&m),PHOTO_OK);
+  assert_true("manifest PSRAM allocations and cleanup",allocation_sizes.size()==2 && allocation_sizes[0]==s.body.size()+1 && allocation_sizes[1]==sizeof(photo_manifest) && live_allocations==0);
+  reset(manifest()); fail_allocation=true;
+  expect("manifest allocation failure",get_manifest(&m),PHOTO_FAILED);
+  assert_true("allocation failure closes HTTP without reading",s.closed && s.cleaned && s.read_calls==0 && live_allocations==0);
+  reset(manifest()); std::strcpy(m.state,"keep"); fail_allocation_number=2;
+  expect("manifest typed allocation failure",get_manifest(&m),PHOTO_FAILED);
+  assert_true("typed allocation failure cleans body and preserves output",!strcmp(manifest_diagnostic.stage,"memory") && s.closed && s.cleaned && live_allocations==0 && !strcmp(m.state,"keep"));
+  reset(manifest()); expect("manifest recovers after OOM",get_manifest(&m),PHOTO_OK);
   assert_true("manifest values",m.count==1 && !strcmp(m.frames[0].id,id.c_str()) && m.idle==30);
   assert_true("request configuration",s.url=="https://bridge/api/photo-frame/v1/manifest" && s.api_key=="secret" && s.accept_encoding=="identity" && !s.redirected && s.closed && s.cleaned);
   for(const char *state : {"disabled","empty","warming","unavailable"}) { reset(manifest(state,"")); expect(state,get_manifest(&m),PHOTO_OK); reset(manifest(state)); expect("nonready with frame",get_manifest(&m),PHOTO_FAILED); }
@@ -75,6 +99,7 @@ int main() {
     {"version","\"version\":1","\"version\":2"}, {"format","rgb565le","rgb888"}, {"size","1228800","1228799"}, {"width","\"width\":1024","\"width\":1023"}, {"fractional number","\"version\":1","\"version\":1.5"}, {"bad id","aaaaaaaa","AAAAAAAA"}, {"bad state","ready","unknown"}, {"missing field","\"generation\"","\"other\""}
   };
   for(auto x:mutations) { auto b=manifest(); replace(b,x.from,x.to); reset(b); expect(x.name,get_manifest(&m),PHOTO_FAILED); }
+  assert_true("invalid manifest schema diagnostic",!strcmp(manifest_diagnostic.stage,"schema"));
   std::string many; for(int i=0;i<9;i++) { if(i) many+=","; many+=frame_json(); } reset(manifest("ready",many)); expect("too many frames",get_manifest(&m),PHOTO_FAILED);
   reset(manifest("ready","")); expect("ready without frames",get_manifest(&m),PHOTO_FAILED);
   auto wrong_schema=manifest(); replace(wrong_schema,"["+frame_json()+"]","{}"); reset(wrong_schema); expect("frames object schema",get_manifest(&m),PHOTO_FAILED);
@@ -164,16 +189,28 @@ int main() {
   assert_true("pixel guards after failures",buf.front()==0x5a && buf.back()==0x5a);
   const std::string block = "{\"kind\":\"weather\",\"render_id\":\""+id+"\",\"sha256\":\""+std::string(64,'b')+"\",\"x\":752,\"y\":36,\"width\":236,\"height\":200,\"expires_at\":1793363400}";
   const std::string context = "{\"version\":1,\"revision\":\""+id+"\",\"server_time\":1793361600,\"clock\":{\"enabled\":true,\"locale\":\"ru\",\"timezone\":\"Europe/Belgrade\",\"clock_format\":\"24h\"},\"blocks\":["+block+"]}";
-  photo_context c{}; auto get_context = [&]() { return photo_fetch_context("https://bridge","secret",&c,cancelled,nullptr); };
+  photo_context c{}; photo_diagnostic context_diagnostic;
+  auto get_context = [&]() { return photo_fetch_context("https://bridge","secret",&c,cancelled,nullptr,&context_diagnostic); };
   reset(context); expect("valid context",get_context(),PHOTO_OK);
+  assert_true("context exact PSRAM size and cleanup",allocation_sizes.size()==1 && allocation_sizes[0]==context.size()+1 && live_allocations==0);
   assert_true("context request and metadata",s.url=="https://bridge/api/photo-frame/v1/context" && c.count==1 && c.blocks[0].width==236 && c.server_time==1793361600);
+  reset(context); fail_allocation=true; std::strcpy(c.locale,"en");
+  expect("context PSRAM OOM",get_context(),PHOTO_FAILED);
+  assert_true("context OOM diagnostic cleanup and unchanged output",!strcmp(context_diagnostic.stage,"memory") && s.closed && s.cleaned && s.read_calls==0 && live_allocations==0 && !strcmp(c.locale,"en"));
+  reset(context); expect("context recovers after OOM",get_context(),PHOTO_OK);
   struct mutation context_mutations[] = {{"context version","\"version\":1","\"version\":2"},{"bad kind","weather","unknown"},{"bad width","\"width\":236","\"width\":237"},{"bad position","\"x\":752","\"x\":900"},{"bad expiry","1793363400","1.5"},{"bad locale","\"ru\"","\"fr\""},{"bad hash","aaaaaaaa","AAAAAAAA"}};
   for (auto x:context_mutations) { auto b=context; replace(b,x.from,x.to); reset(b); expect(x.name,get_context(),PHOTO_FAILED); }
   auto duplicate_key=context; replace(duplicate_key,"\"version\":1", "\"version\":1,\"version\":1"); reset(duplicate_key); expect("duplicate JSON key",get_context(),PHOTO_FAILED);
   auto duplicate=context; replace(duplicate,block,block+","+block); reset(duplicate); expect("duplicate kind",get_context(),PHOTO_FAILED);
   reset(context); s.status=404; expect("old bridge",get_context(),PHOTO_NOT_FOUND);
   reset(context); s.cancel_on_final=true; expect("context cancellation",get_context(),PHOTO_CANCELLED);
+  assert_true("cancelled context releases allocation and HTTP",s.closed && s.cleaned && live_allocations==0);
+  reset(context); s.length=context.size()+1; expect("context short EOF",get_context(),PHOTO_FAILED);
+  assert_true("short context releases allocation",!strcmp(context_diagnostic.stage,"EOF") && s.closed && s.cleaned && live_allocations==0);
+  reset(context+"x"); s.length=context.size(); expect("context incomplete complete-data validation",get_context(),PHOTO_FAILED);
+  assert_true("incomplete context releases allocation",!strcmp(context_diagnostic.stage,"complete") && s.closed && s.cleaned && live_allocations==0);
   reset(context); s.length=4097; expect("context size cap",get_context(),PHOTO_FAILED);
+  assert_true("oversized context rejected before allocation",allocation_sizes.empty() && s.closed && s.cleaned);
   const std::string v2clock = "{\"kind\":\"clock\",\"render_id\":\""+std::string(64,'c')+"\",\"sha256\":\""+std::string(64,'d')+"\",\"x\":24,\"y\":460,\"width\":480,\"height\":128,\"expires_at\":1793363400}";
   const std::string v2event = "{\"kind\":\"event\",\"render_id\":\""+std::string(64,'e')+"\",\"sha256\":\""+std::string(64,'f')+"\",\"x\":530,\"y\":450,\"width\":456,\"height\":112,\"expires_at\":1793361900}";
   const std::string v2 = "{\"version\":2,\"frame_id\":\""+id+"\",\"revision\":\""+id+"\",\"server_time\":1793361600,\"clock\":{\"enabled\":true,\"locale\":\"en\",\"timezone\":\"Europe/Belgrade\",\"clock_format\":\"12h\",\"tone\":\"dark\",\"backdrop\":true},\"blocks\":["+block+","+v2event+","+v2clock+"]}";

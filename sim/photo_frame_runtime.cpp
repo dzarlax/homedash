@@ -10,6 +10,7 @@
 #include <ctime>
 #include <cstdlib>
 #include <cstdio>
+#include <new>
 struct FakeTask {
   std::mutex mutex;
   std::condition_variable wake;
@@ -17,6 +18,10 @@ struct FakeTask {
 };
 static thread_local FakeTask *current = nullptr;
 SemaphoreHandle_t xSemaphoreCreateMutex() { return new std::mutex; }
+SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *storage) {
+  static_assert(sizeof(std::mutex) <= sizeof(storage->storage));
+  return new (storage->storage) std::mutex;
+}
 int xSemaphoreTake(SemaphoreHandle_t h, unsigned) {
   static_cast<std::mutex *>(h)->lock();
   return pdTRUE;

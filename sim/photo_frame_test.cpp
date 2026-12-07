@@ -7,6 +7,10 @@
 #include <initializer_list>
 
 extern int photo_test_alloc_fail_after;
+extern "C" void *sim_heap_watched_pointer;
+extern "C" unsigned sim_heap_watched_frees;
+static bool overlay_network_change = false;
+static photo_result overlay_result = PHOTO_FAILED;
 static int64_t fake_seconds = 0;
 static bool pointer_down = false;
 static int pointer_x = 10, pointer_y = 10;
@@ -65,19 +69,24 @@ static void tap_control(lv_indev_t *indev, int index) {
 extern "C" int64_t esp_timer_get_time() { return fake_seconds * 1000000; }
 unsigned ulTaskNotifyTake(int, unsigned) { return 0; }
 static bool acknowledge_worker = false;
+static bool worker_create_fails = false;
+static unsigned photo_task_creates = 0, photo_mutex_takes = 0;
 void vTaskDelay(unsigned) {
   ++fake_seconds;
   if (acknowledge_worker)
     busy.store(false);
 }
-int xTaskCreatePinnedToCore(void (*)(void *), const char *, unsigned, void *,
+int xTaskCreatePinnedToCore(void (*)(void *), const char *, unsigned stack, void *,
                             unsigned, TaskHandle_t *out, int) {
+  assert(stack == 12 * 1024); ++photo_task_creates;
+  if (worker_create_fails) return 0;
   *out = (void *)1;
   return pdPASS;
 }
 void xTaskNotifyGive(TaskHandle_t) {}
 SemaphoreHandle_t xSemaphoreCreateMutex() { return (void *)1; }
-int xSemaphoreTake(SemaphoreHandle_t, unsigned) { return pdTRUE; }
+SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *p) { return p; }
+int xSemaphoreTake(SemaphoreHandle_t, unsigned) { ++photo_mutex_takes; return pdTRUE; }
 int xSemaphoreGive(SemaphoreHandle_t) { return pdTRUE; }
 bool lvgl_port_lock(int) { return true; }
 void lvgl_port_unlock() {}
@@ -91,31 +100,214 @@ photo_result photo_fetch_pixels(const char *, const char *,
   return PHOTO_FAILED;
 }
 photo_result photo_fetch_context(const char *, const char *, photo_context *, photo_cancel_fn, void *, photo_diagnostic *, int, const char *) { return PHOTO_FAILED; }
-photo_result photo_fetch_overlay(const char *, const char *, const photo_overlay_block *, uint8_t *, photo_cancel_fn, void *, photo_diagnostic *, int) { return PHOTO_FAILED; }
-static void complete_context_404() { if (busy && job.kind == CONTEXT) { job.result = PHOTO_NOT_FOUND; job.complete = true; busy = false; tick(nullptr); } }
+photo_result photo_fetch_overlay(const char *, const char *, const photo_overlay_block *, uint8_t *, photo_cancel_fn cancel, void *ctx, photo_diagnostic *, int) {
+  if (overlay_network_change) {
+    assert(!cancel(ctx));
+    photo_frame_update_network("next-fixture", "next-key");
+    assert(cancel(ctx));
+  }
+  return overlay_result;
+}
+static void complete_context_404() { if (busy && photo_state()->job.kind == CONTEXT) { photo_state()->job.result = PHOTO_NOT_FOUND; photo_state()->job.complete = true; busy = false; tick(nullptr); } }
 static void complete_manifest() {
-  assert(busy.load() && job.kind == MANIFEST);
-  job.manifest = {};
-  strcpy(job.manifest.state, "ready");
-  job.manifest.idle = 300;
-  job.manifest.interval = 60;
-  job.manifest.stale = 900;
-  job.manifest.count = 2;
-  memset(job.manifest.frames[0].id, 'a', 64);
-  memset(job.manifest.frames[1].id, 'b', 64);
-  job.result = PHOTO_OK;
-  job.complete = true;
+  assert(busy.load() && photo_state()->job.kind == MANIFEST);
+  photo_state()->job.manifest = {};
+  strcpy(photo_state()->job.manifest.state, "ready");
+  photo_state()->job.manifest.idle = 300;
+  photo_state()->job.manifest.interval = 60;
+  photo_state()->job.manifest.stale = 900;
+  photo_state()->job.manifest.count = 2;
+  memset(photo_state()->job.manifest.frames[0].id, 'a', 64);
+  memset(photo_state()->job.manifest.frames[1].id, 'b', 64);
+  photo_state()->job.result = PHOTO_OK;
+  photo_state()->job.complete = true;
   busy = false;
 }
 static void complete_frame(photo_result r = PHOTO_OK) {
-  assert(busy.load() && job.kind == FRAME);
-  job.result = r;
-  job.complete = true;
+  assert(busy.load() && photo_state()->job.kind == FRAME);
+  photo_state()->job.result = r;
+  photo_state()->job.complete = true;
   busy = false;
+}
+
+static unsigned redraw_flushes = 0;
+static void count_redraw_flush(lv_display_t *display, const lv_area_t *, uint8_t *) {
+  ++redraw_flushes;
+  lv_display_flush_ready(display);
+}
+static unsigned refresh_photo_display(lv_display_t *display) {
+  redraw_flushes = 0;
+  lv_refr_now(display);
+  return redraw_flushes;
+}
+static void test_paused_photo_redraw(const web_preferences_t &prefs) {
+  // Match the panel's two full-size DIRECT buffers. Flushes count the regions
+  // actually sent to the display, after LVGL clips and merges invalidations.
+  alignas(64) static uint16_t first[1024 * 600], second[1024 * 600];
+  auto *display = lv_display_get_default();
+  lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
+  lv_display_set_buffers(display, first, second, sizeof(first), LV_DISPLAY_RENDER_MODE_DIRECT);
+  lv_display_set_flush_cb(display, count_redraw_flush);
+  detach();
+  assert(!lv_obj_has_flag(tileview, LV_OBJ_FLAG_HIDDEN));
+  lv_tileview_set_tile(tileview, nav_tiles[0], LV_ANIM_OFF);
+  refresh_photo_display(display);
+  assert(lv_obj_is_visible(lbl_datetime));
+  lv_label_set_text(lbl_datetime, "Uncovered dashboard update");
+  assert(refresh_photo_display(display) > 0);
+  assert(allocate_buffers());
+  memset(buffers[0], 0, PHOTO_FRAME_BYTES);
+  photo_state()->manifest = {};
+  last_poll = last_ready = context_poll = now();
+  publish(0, "static-fixture");
+  photo_frame_confirm_timezone(prefs.timezone, prefs.posix_timezone);
+  auto &ctx = photo_state()->context;
+  ctx.version = 3; ctx.clock_enabled = true;
+  strcpy(ctx.locale, "en"); strcpy(ctx.clock_format, "24h");
+  strcpy(ctx.timezone, prefs.timezone);
+  context_known = true;
+  setenv("HOMEDASH_SIM_FIXED_CLOCK", "1793362000", 1);
+  execute_control(2);
+  assert(slideshow_paused);
+  tick(nullptr);
+  assert(clock_panel && clock_label && !lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
+  assert(refresh_photo_display(display) > 0);
+  for (int i = 0; i < 10; ++i) {
+    ++fake_seconds;
+    tick(nullptr);
+    assert(refresh_photo_display(display) == 0 && "unchanged paused photo flushed");
+  }
+
+  setenv("HOMEDASH_SIM_FIXED_CLOCK", "1793362060", 1);
+  tick(nullptr);
+  assert(refresh_photo_display(display) > 0);
+  set_info_hidden(true);
+  assert(refresh_photo_display(display) > 0);
+  tick(nullptr);
+  assert(refresh_photo_display(display) == 0 && "hidden clock dirtied the photo");
+  set_info_hidden(false);
+  tick(nullptr);
+  assert(refresh_photo_display(display) > 0);
+  photo_frame_confirm_timezone("Invalid/Fixture", prefs.posix_timezone);
+  tick(nullptr);
+  assert(lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
+  assert(refresh_photo_display(display) > 0);
+  const auto check_ineligible_clock_toggle = [&] {
+    // A flush may occur between a control action and the next photo tick.
+    execute_control(3);
+    assert(info_hidden);
+    assert(refresh_photo_display(display) == 0);
+    execute_control(3);
+    assert(!info_hidden);
+    assert(lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
+    assert(lv_obj_has_flag(date_label, LV_OBJ_FLAG_HIDDEN));
+    assert(refresh_photo_display(display) == 0);
+  };
+  check_ineligible_clock_toggle();
+  photo_frame_confirm_timezone(prefs.timezone, prefs.posix_timezone);
+  tick(nullptr);
+  assert(!lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
+  assert(refresh_photo_display(display) > 0);
+  ctx.clock_enabled = false;
+  tick(nullptr);
+  assert(!clock_panel && lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
+  assert(refresh_photo_display(display) > 0);
+  check_ineligible_clock_toggle();
+  ctx.clock_enabled = true;
+  tick(nullptr);
+  assert(clock_panel && !lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
+  assert(refresh_photo_display(display) > 0);
+
+  show_controls();
+  assert(refresh_photo_display(display) > 0);
+  tick(nullptr);
+  assert(refresh_photo_display(display) == 0 && "unchanged controls dirtied the photo");
+  execute_control(2);
+  assert(!slideshow_paused && refresh_photo_display(display) > 0);
+  clear_controls();
+  assert(refresh_photo_display(display) > 0);
+
+  assert(lv_obj_has_flag(tileview, LV_OBJ_FLAG_HIDDEN));
+  lv_label_set_text(lbl_datetime, "Covered dashboard update");
+  assert(refresh_photo_display(display) == 0 && "covered dashboard dirtied the photo");
+  detach();
+  assert(!lv_obj_has_flag(tileview, LV_OBJ_FLAG_HIDDEN));
+  assert(!strcmp(lv_label_get_text(lbl_datetime), "Covered dashboard update"));
+  assert(refresh_photo_display(display) > 0);
+  lv_obj_add_flag(tileview, LV_OBJ_FLAG_HIDDEN);
+  publish(0, "second-fixture");
+  detach();
+  assert(lv_obj_has_flag(tileview, LV_OBJ_FLAG_HIDDEN));
+  lv_obj_clear_flag(tileview, LV_OBJ_FLAG_HIDDEN);
+  unsetenv("HOMEDASH_SIM_FIXED_CLOCK");
 }
 int main() {
   lv_init();
   lv_display_create(1024, 600);
+  if (const char *scenario = getenv("PHOTO_STATE_OOM")) {
+    if (!strcmp(scenario, "worker-transfer")) {
+      photo_frame_ui_init();
+      photo_frame_network_init("fixture", "fixture");
+      assert(photo_state() && worker.load() && !overlay);
+      photo_overlay_block block = {};
+      strcpy(block.kind, "weather");
+      block.width = 2; block.height = 2;
+      for (int changed = 0; changed < 2; ++changed) {
+        auto *staging = static_cast<uint8_t *>(heap_caps_malloc(8, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        assert(staging);
+        sim_heap_watched_pointer = staging; sim_heap_watched_frees = 0;
+        overlay_network_change = changed;
+        overlay_result = PHOTO_OK;
+        assert(submit(CARD, 0, nullptr, &block, staging));
+        assert(busy.load() && photo_state()->job.staging == staging);
+        process_photo_job();
+        assert(!busy.load() && photo_state()->job.complete && photo_state()->job.result == PHOTO_OK);
+        assert(photo_state()->job.staging == staging && !photo_state()->active.staging && sim_heap_watched_frees == 0);
+        tick(nullptr);
+        assert(!photo_state()->job.staging && !photo_state()->completed.staging && sim_heap_watched_frees == 1);
+        tick(nullptr);
+        assert(sim_heap_watched_frees == 1);
+        sim_heap_watched_pointer = nullptr;
+      }
+      assert(!strcmp(bridge_url, "next-fixture"));
+      puts("PASS: worker CARD staging handoff and in-flight network cancellation");
+      return 0;
+    }
+    const bool task_failure = !strcmp(scenario, "task-pause");
+    const bool ota = task_failure || !strcmp(scenario, "ota");
+    const bool clear = !strcmp(scenario, "clear");
+    const bool handoff = clear || !strcmp(scenario, "handoff");
+    if (task_failure) worker_create_fails = true; else photo_test_alloc_fail_after = 0;
+    photo_frame_ui_init();
+    photo_frame_network_init("fixture", "fixture");
+    assert(!photo_frame_start_now());
+    if (handoff) photo_frame_update_network(clear ? "" : "new-fixture", clear ? "" : "new-key");
+    if (ota) assert(photo_frame_pause_for_ota());
+    unsigned creates = photo_task_creates;
+    photo_test_alloc_fail_after = -1; worker_create_fails = false;
+    fake_seconds = 29; tick(nullptr); assert(!worker.load());
+    fake_seconds = 31; tick(nullptr);
+    if (ota) {
+      photo_frame_network_init("latest-fixture", "latest-key");
+      assert(!worker.load() && photo_task_creates == creates);
+      photo_frame_resume_after_ota(); tick(nullptr);
+    }
+    assert(worker.load());
+    if (handoff && !ota) {
+      assert(!strcmp(bridge_url, clear ? "" : "new-fixture"));
+      assert(!strcmp(bridge_key, clear ? "" : "new-key"));
+    }
+    if (ota) { assert(!strcmp(bridge_url,"latest-fixture") && !strcmp(bridge_key,"latest-key")); }
+    auto *original_payload = photo_state(); unsigned workers = photo_task_creates;
+    photo_frame_ui_init(); tick(nullptr);
+    assert(photo_state() == original_payload && photo_task_creates == workers);
+    assert(original_payload->job.diagnostic.stage);
+    // A pending handoff must not accept a job with a new epoch and old URL.
+    photo_frame_update_network("next-fixture", "next-key");
+    assert(!submit(MANIFEST,0,nullptr));
+    puts("PASS: photo payload/worker OOM, latest config, OTA defer and stable ownership");
+    return 0;
+  }
   ui_dashboard_create();
   photo_frame_ui_init();
   photo_frame_network_init("fixture", "fixture");
@@ -183,10 +375,10 @@ int main() {
   assert(!busy.load());
   fake_seconds = 300;
   tick(nullptr);
-  assert(job.kind == MANIFEST);
+  assert(photo_state()->job.kind == MANIFEST);
   complete_manifest();
   tick(nullptr);
-  assert(job.kind == FRAME);
+  assert(photo_state()->job.kind == FRAME);
   complete_frame();
   ui_dashboard_open_settings();
   ui_dashboard_update_recovery("HomeDash-Setup-DEMO", "TestOnlyPassword", "http://192.168.4.1");
@@ -231,8 +423,8 @@ int main() {
   // requested image is ready.
   pointer(indev, true, 300, 240); pointer(indev, true, 380, 245); pointer(indev, false, 0, 0);
   assert(manual_target_pending && manual_target_id[0] == 'b');
-  tick(nullptr); assert(busy && job.kind == FRAME && job.frame.id[0] == 'b');
-  unsigned obsolete_generation = job.generation;
+  tick(nullptr); assert(busy && photo_state()->job.kind == FRAME && photo_state()->job.frame.id[0] == 'b');
+  unsigned obsolete_generation = photo_state()->job.generation;
   pointer(indev, true, 380, 240); pointer(indev, true, 300, 245); pointer(indev, false, 0, 0);
   assert(!manual_target_pending && shown_id[0] == 'a' && epoch.load() != obsolete_generation);
   complete_frame(); tick(nullptr);
@@ -240,7 +432,7 @@ int main() {
   // A fresh next request can proceed after the obsolete response is discarded.
   pointer(indev, true, 300, 240); pointer(indev, true, 380, 245); pointer(indev, false, 0, 0);
   assert(manual_target_pending && manual_target_id[0] == 'b');
-  tick(nullptr); assert(busy && job.kind == FRAME && job.frame.id[0] == 'b');
+  tick(nullptr); assert(busy && photo_state()->job.kind == FRAME && photo_state()->job.frame.id[0] == 'b');
   complete_frame(); tick(nullptr); assert(shown_id[0] == 'b');
   assert(overlay == initial_overlay);
   complete_context_404();
@@ -251,7 +443,7 @@ int main() {
   assert(slideshow_paused);
   pointer(indev, true, 400, 240); pointer(indev, true, 480, 240); pointer(indev, false, 0, 0);
   assert(manual_target_pending && manual_target_id[0] == 'a');
-  tick(nullptr); assert(busy && job.kind == FRAME && job.frame.id[0] == 'a');
+  tick(nullptr); assert(busy && photo_state()->job.kind == FRAME && photo_state()->job.frame.id[0] == 'a');
   complete_frame(); tick(nullptr); assert(shown_id[0] == 'a' && slideshow_paused);
   complete_context_404();
   assert_controls_on_screen();
@@ -262,8 +454,8 @@ int main() {
   last_poll = fake_seconds - 60;
   last_touch = fake_seconds - idle_seconds;
   tick(nullptr);
-  assert(job.kind == MANIFEST);
-  unsigned old = job.generation;
+  assert(photo_state()->job.kind == MANIFEST);
+  unsigned old = photo_state()->job.generation;
   assert(!photo_frame_touch(true));
   assert(epoch.load() != old);
   photo_frame_touch(false);
@@ -281,17 +473,17 @@ int main() {
   assert(!busy.load());
   fake_seconds = 1300;
   tick(nullptr);
-  assert(job.kind == MANIFEST);
+  assert(photo_state()->job.kind == MANIFEST);
   complete_manifest();
   tick(nullptr);
   complete_frame(PHOTO_FAILED);
-  job.diagnostic = {"deadline", 200, 0, 8192};
+  photo_state()->job.diagnostic = {"deadline", 200, 0, 8192};
   tick(nullptr);
   assert(!overlay);
   assert(retry_after > fake_seconds);
   fake_seconds += 60;
   tick(nullptr);
-  assert(job.kind == MANIFEST);
+  assert(photo_state()->job.kind == MANIFEST);
   complete_manifest();
   tick(nullptr);
   complete_frame();
@@ -304,25 +496,25 @@ int main() {
   last_ready = fake_seconds - stale_seconds + 1;
   last_poll = fake_seconds;
   busy = false;
-  job.complete = false;
+  photo_state()->job.complete = false;
   tick(nullptr);
   assert(overlay == stale_overlay && manifest_ready && !busy.load());
   last_ready = fake_seconds - stale_seconds;
   tick(nullptr);
   assert(overlay == stale_overlay && !manifest_ready && load_error);
-  assert(busy && job.kind == MANIFEST && stale_refresh_pending);
-  job.result = PHOTO_FAILED; job.complete = true; busy = false; tick(nullptr);
+  assert(busy && photo_state()->job.kind == MANIFEST && stale_refresh_pending);
+  photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr);
   assert(overlay == stale_overlay && load_error && retry_requested);
   hold_for_controls(indev);
   assert(controls_visible && control_status && !lv_obj_has_flag(control_status, LV_OBJ_FLAG_HIDDEN));
   assert_controls_on_screen();
   tap_control(indev, 4);
   assert(retry_requested && !stale_refresh_pending);
-  tick(nullptr); assert(busy && job.kind == MANIFEST);
+  tick(nullptr); assert(busy && photo_state()->job.kind == MANIFEST);
   complete_manifest(); tick(nullptr);
   assert(overlay == stale_overlay && manifest_ready && shown_id[0] == 'a');
-  if (busy && job.kind == CONTEXT) complete_context_404();
-  assert(busy && job.kind == FRAME && job.frame.id[0] == 'b');
+  if (busy && photo_state()->job.kind == CONTEXT) complete_context_404();
+  assert(busy && photo_state()->job.kind == FRAME && photo_state()->job.frame.id[0] == 'b');
   complete_frame(); tick(nullptr);
   assert(overlay == stale_overlay && shown_id[0] == 'b' && !load_error && !retry_requested);
   complete_context_404();
@@ -336,39 +528,39 @@ int main() {
   last_ready = fake_seconds;
   retry_after = 0;
   interval_seconds = 15;
-  current_manifest = {};
-  current_manifest.count = 2;
-  memset(current_manifest.frames[0].id, 'a', 64);
-  memset(current_manifest.frames[1].id, 'b', 64);
+  photo_state()->manifest = {};
+  photo_state()->manifest.count = 2;
+  memset(photo_state()->manifest.frames[0].id, 'a', 64);
+  memset(photo_state()->manifest.frames[1].id, 'b', 64);
   manifest_ready = true;
   assert(allocate_buffers());
-  publish(0, current_manifest.frames[0].id);
+  publish(0, photo_state()->manifest.frames[0].id);
   context_poll = fake_seconds;
   fake_seconds += 14;
   tick(nullptr);
   assert(!busy.load());
   fake_seconds++;
   tick(nullptr);
-  assert(busy.load() && job.kind == FRAME);
-  assert(job.frame.id[0] == 'b');
+  assert(busy.load() && photo_state()->job.kind == FRAME);
+  assert(photo_state()->job.frame.id[0] == 'b');
   complete_frame();
   tick(nullptr);
   assert(shown_id[0] == 'b');
   complete_context_404();
   // A one-frame playlist must not download the same frame again.
-  current_manifest.frames[0] = current_manifest.frames[1];
-  current_manifest.count = 1;
+  photo_state()->manifest.frames[0] = photo_state()->manifest.frames[1];
+  photo_state()->manifest.count = 1;
   fake_seconds += 15;
   tick(nullptr);
   assert(!busy.load());
   // Disabled and empty manifests release both buffers after worker completion.
   for (const char *state : {"disabled", "empty"}) {
     assert(allocate_buffers());
-    publish(0, current_manifest.frames[0].id);
+    publish(0, photo_state()->manifest.frames[0].id);
     assert(submit(MANIFEST, 0, nullptr));
     complete_manifest();
-    strcpy(job.manifest.state, state);
-    job.manifest.count = 0;
+    strcpy(photo_state()->job.manifest.state, state);
+    photo_state()->job.manifest.count = 0;
     tick(nullptr);
     assert(!overlay && !buffers[0] && !buffers[1] && !manifest_ready);
   }
@@ -376,11 +568,14 @@ int main() {
   // acknowledgement the photo UI and buffers are released and the cached
   // manifest is cleared.
   assert(allocate_buffers());
-  publish(0, current_manifest.frames[0].id);
+  publish(0, photo_state()->manifest.frames[0].id);
   manifest_ready = true;
   busy = true;
   acknowledge_worker = false;
+  unsigned takes_before_pause = photo_mutex_takes;
   assert(!photo_frame_pause_for_ota());
+  assert(photo_mutex_takes > takes_before_pause); // Barrier precedes observing busy.
+
   assert(buffers[0] && buffers[1]);
   acknowledge_worker = true;
   assert(photo_frame_pause_for_ota());
@@ -395,11 +590,11 @@ int main() {
   lv_tileview_set_tile(tileview, nav_tiles[2], LV_ANIM_OFF);
   lv_obj_update_layout(lv_screen_active());
   assert(photo_frame_start_now());
-  assert(busy.load() && job.kind == MANIFEST);
+  assert(busy.load() && photo_state()->job.kind == MANIFEST);
   assert(manual_requested);
   complete_manifest();
   tick(nullptr);
-  assert(busy.load() && job.kind == FRAME);
+  assert(busy.load() && photo_state()->job.kind == FRAME);
   complete_frame();
   tick(nullptr);
   assert(overlay);
@@ -493,10 +688,10 @@ int main() {
   assert(!overlay && !manual_requested && !busy.load());
   // A failed manual attempt leaves photo mode closed.
   assert(photo_frame_start_now());
-  assert(busy.load() && job.kind == MANIFEST);
-  job.result = PHOTO_FAILED;
-  job.diagnostic = {"HTTP", 401, 0};
-  job.complete = true;
+  assert(busy.load() && photo_state()->job.kind == MANIFEST);
+  photo_state()->job.result = PHOTO_FAILED;
+  photo_state()->job.diagnostic = {"HTTP", 401, 0};
+  photo_state()->job.complete = true;
   busy = false;
   tick(nullptr);
   assert(!overlay);
@@ -506,7 +701,7 @@ int main() {
   assert(photo_frame_start_now());
   complete_manifest();
   tick(nullptr);
-  assert(busy.load() && job.kind == FRAME);
+  assert(busy.load() && photo_state()->job.kind == FRAME);
   photo_frame_touch(true);
   photo_frame_touch(false);
   complete_frame();
@@ -514,8 +709,8 @@ int main() {
   assert(!overlay && !manual_requested);
   assert(photo_frame_start_now());
   complete_manifest();
-  strcpy(job.manifest.state, "disabled");
-  job.manifest.count = 0;
+  strcpy(photo_state()->job.manifest.state, "disabled");
+  photo_state()->job.manifest.count = 0;
   tick(nullptr);
   assert(!overlay && !manual_requested);
   paused = true;
@@ -530,9 +725,9 @@ int main() {
   assert(visible_overlay && shown_id[0] == 'a');
   fake_seconds += 60; tick(nullptr);
   complete_context_404();
-  assert(busy.load() && job.kind == MANIFEST && overlay == visible_overlay);
+  assert(busy.load() && photo_state()->job.kind == MANIFEST && overlay == visible_overlay);
   complete_manifest(); tick(nullptr);
-  assert(busy.load() && job.kind == FRAME && overlay == visible_overlay);
+  assert(busy.load() && photo_state()->job.kind == FRAME && overlay == visible_overlay);
   complete_frame(PHOTO_FAILED); tick(nullptr);
   assert(overlay == visible_overlay && shown_id[0] == 'a' && load_error);
   hold_for_controls(indev);
@@ -540,39 +735,39 @@ int main() {
   assert_controls_on_screen();
   tap_control(indev, 4);
   assert(!load_error && retry_requested);
-  tick(nullptr); assert(busy && job.kind == MANIFEST);
+  tick(nullptr); assert(busy && photo_state()->job.kind == MANIFEST);
   complete_manifest(); tick(nullptr);
-  assert(busy.load() && job.kind == FRAME && job.frame.id[0] == 'b' && overlay == visible_overlay);
+  assert(busy.load() && photo_state()->job.kind == FRAME && photo_state()->job.frame.id[0] == 'b' && overlay == visible_overlay);
   complete_frame(); tick(nullptr);
   assert(overlay == visible_overlay && shown_id[0] == 'b' && !retry_requested);
   // Context changes do not reset the current image or slide time; card failures
   // retain non-expired pixels, and expiry uses monotonic server time.
   complete_context_404();
   int64_t slide_before = last_slide;
-  context_poll = 0; tick(nullptr); assert(job.kind == CONTEXT);
+  context_poll = 0; tick(nullptr); assert(photo_state()->job.kind == CONTEXT);
   web_preferences_t clock_prefs = {}; web_preferences_defaults(&clock_prefs);
   clock_prefs.revision = 1; strcpy(clock_prefs.settings_url, "https://example.test/settings/");
   ui_dashboard_apply_preferences(&clock_prefs);
   photo_frame_confirm_timezone(clock_prefs.timezone, clock_prefs.posix_timezone);
-  job.context = {}; job.context.server_time = 1793361600; job.context.count = 1;
-  job.context.clock_enabled = true; strcpy(job.context.locale, "en");
-  strcpy(job.context.timezone, clock_prefs.timezone); strcpy(job.context.clock_format, "12h");
-  strcpy(job.context.blocks[0].kind, "weather"); memset(job.context.blocks[0].id, 'c', 64);
-  job.context.blocks[0].width = 10; job.context.blocks[0].height = 10;
-  job.context.blocks[0].expires_at = 1793361700;
-  job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-  assert(job.kind == CARD && job.staging); memset(job.staging, 0, 200);
-  job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-  assert(cards[0].pixels && overlay == visible_overlay && last_slide == slide_before);
+  photo_state()->job.context = {}; photo_state()->job.context.server_time = 1793361600; photo_state()->job.context.count = 1;
+  photo_state()->job.context.clock_enabled = true; strcpy(photo_state()->job.context.locale, "en");
+  strcpy(photo_state()->job.context.timezone, clock_prefs.timezone); strcpy(photo_state()->job.context.clock_format, "12h");
+  strcpy(photo_state()->job.context.blocks[0].kind, "weather"); memset(photo_state()->job.context.blocks[0].id, 'c', 64);
+  photo_state()->job.context.blocks[0].width = 10; photo_state()->job.context.blocks[0].height = 10;
+  photo_state()->job.context.blocks[0].expires_at = 1793361700;
+  photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(photo_state()->job.kind == CARD && photo_state()->job.staging); memset(photo_state()->job.staging, 0, 200);
+  photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(photo_state()->cards[0].pixels && overlay == visible_overlay && last_slide == slide_before);
   assert(clock_label && date_label && !lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
   clear_controls();
   hold_for_controls(indev);
   assert_controls_on_screen();
   tap_control(indev, 3);
-  assert(info_hidden && lv_obj_has_flag(cards[0].object, LV_OBJ_FLAG_HIDDEN));
+  assert(info_hidden && lv_obj_has_flag(photo_state()->cards[0].object, LV_OBJ_FLAG_HIDDEN));
   assert(lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN) && lv_obj_has_flag(date_label, LV_OBJ_FLAG_HIDDEN));
   tap_control(indev, 3);
-  assert(!info_hidden && !lv_obj_has_flag(cards[0].object, LV_OBJ_FLAG_HIDDEN));
+  assert(!info_hidden && !lv_obj_has_flag(photo_state()->cards[0].object, LV_OBJ_FLAG_HIDDEN));
   assert(!lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
   for (int i = 0; i < 4; ++i) {
     assert(clock_shadow[i] && date_shadow[i]);
@@ -588,69 +783,69 @@ int main() {
   assert(lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
   photo_frame_confirm_timezone(clock_prefs.timezone, clock_prefs.posix_timezone); render_clock();
   assert(!lv_obj_has_flag(clock_label, LV_OBJ_FLAG_HIDDEN));
-  context_poll = 0; tick(nullptr); assert(job.kind == CONTEXT);
-  job.result = PHOTO_FAILED; job.complete = true; busy = false; tick(nullptr);
-  assert(cards[0].pixels && overlay == visible_overlay && last_slide == slide_before);
+  context_poll = 0; tick(nullptr); assert(photo_state()->job.kind == CONTEXT);
+  photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(photo_state()->cards[0].pixels && overlay == visible_overlay && last_slide == slide_before);
   fake_seconds += 101; last_ready = fake_seconds; last_poll = fake_seconds; last_slide = fake_seconds; context_poll = fake_seconds;
-  tick(nullptr); assert(!cards[0].pixels && overlay == visible_overlay);
+  tick(nullptr); assert(!photo_state()->cards[0].pixels && overlay == visible_overlay);
   // A context delayed in transit must not extend an already expired card.
-  context_poll = 0; tick(nullptr); assert(job.kind == CONTEXT);
-  job.context = {}; job.context.server_time = 1793362000; job.context.count = 1;
-  strcpy(job.context.blocks[0].kind, "event"); memset(job.context.blocks[0].id, 'd', 64);
-  job.context.blocks[0].width = 10; job.context.blocks[0].height = 10;
-  job.context.blocks[0].expires_at = 1793362005;
-  fake_seconds += 6; job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-  assert(!cards[1].pixels && (!busy || job.kind != CARD));
+  context_poll = 0; tick(nullptr); assert(photo_state()->job.kind == CONTEXT);
+  photo_state()->job.context = {}; photo_state()->job.context.server_time = 1793362000; photo_state()->job.context.count = 1;
+  strcpy(photo_state()->job.context.blocks[0].kind, "event"); memset(photo_state()->job.context.blocks[0].id, 'd', 64);
+  photo_state()->job.context.blocks[0].width = 10; photo_state()->job.context.blocks[0].height = 10;
+  photo_state()->job.context.blocks[0].expires_at = 1793362005;
+  fake_seconds += 6; photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(!photo_state()->cards[1].pixels && (!busy || photo_state()->job.kind != CARD));
   // Late frame-bound metadata and pixels cannot affect the successor frame.
-  if (busy) { job.result = PHOTO_CANCELLED; job.complete = true; busy = false; tick(nullptr); }
-  current_manifest.overlay_context_version = 2; context_poll = 0; tick(nullptr);
-  assert(busy && job.kind == CONTEXT); char previous[65]; strcpy(previous, shown_id);
+  if (busy) { photo_state()->job.result = PHOTO_CANCELLED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
+  photo_state()->manifest.overlay_context_version = 2; context_poll = 0; tick(nullptr);
+  assert(busy && photo_state()->job.kind == CONTEXT); char previous[65]; strcpy(previous, shown_id);
   char next[65]; memset(next, 'e', 64); next[64] = 0;
   publish(displayed == 0 ? 1 : 0, next); int64_t changed_at = last_slide;
-  job.context = {}; job.context.clock_enabled = true; strcpy(job.context.tone, "dark");
-  job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-  assert(!context_known && !cards[0].pixels && !strcmp(shown_id, next) && last_slide == changed_at);
-  if (busy) { job.result = PHOTO_CANCELLED; job.complete = true; busy = false; tick(nullptr); }
-  context_poll = esp_timer_get_time() / 1000000; wanted = {}; context_known = true;
-  wanted.count = 1; strcpy(wanted.blocks[0].kind, "weather"); memset(wanted.blocks[0].id, 'f', 64);
-  wanted.blocks[0].width = 10; wanted.blocks[0].height = 10; wanted.blocks[0].expires_at = server_now() + 100;
-  uint8_t *late = (uint8_t *)malloc(200); assert(submit(CARD, 0, nullptr, &wanted.blocks[0], late));
-  strcpy(job.bound_frame, previous); job.result = PHOTO_OK; job.complete = true; busy = false;
+  photo_state()->job.context = {}; photo_state()->job.context.clock_enabled = true; strcpy(photo_state()->job.context.tone, "dark");
+  photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(!context_known && !photo_state()->cards[0].pixels && !strcmp(shown_id, next) && last_slide == changed_at);
+  if (busy) { photo_state()->job.result = PHOTO_CANCELLED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
+  context_poll = esp_timer_get_time() / 1000000; photo_state()->context = {}; context_known = true;
+  photo_state()->context.count = 1; strcpy(photo_state()->context.blocks[0].kind, "weather"); memset(photo_state()->context.blocks[0].id, 'f', 64);
+  photo_state()->context.blocks[0].width = 10; photo_state()->context.blocks[0].height = 10; photo_state()->context.blocks[0].expires_at = server_now() + 100;
+  uint8_t *late = (uint8_t *)malloc(200); assert(submit(CARD, 0, nullptr, &photo_state()->context.blocks[0], late));
+  strcpy(photo_state()->job.bound_frame, previous); photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false;
   card_retry = esp_timer_get_time() / 1000000 + 60; tick(nullptr);
-  assert(!cards[0].pixels && last_slide == changed_at);
-  // Protocol changes on the same slide clear old cards and immediately fetch
+  assert(!photo_state()->cards[0].pixels && last_slide == changed_at);
+  // Protocol changes on the same slide clear old photo_state()->cards and immediately fetch
   // using the negotiated version, without moving the slide deadline.
-  current_manifest.frames[0] = {}; strcpy(current_manifest.frames[0].id, next);
-  current_manifest.count = 1; current_manifest.overlay_context_version = 1;
+  photo_state()->manifest.frames[0] = {}; strcpy(photo_state()->manifest.frames[0].id, next);
+  photo_state()->manifest.count = 1; photo_state()->manifest.overlay_context_version = 1;
   for (int target_version : {2, 1}) {
-    context_known = true; strcpy(wanted.tone, "dark");
-    cards[0].pixels = (uint8_t *)malloc(200); assert(cards[0].pixels);
+    context_known = true; strcpy(photo_state()->context.tone, "dark");
+    photo_state()->cards[0].pixels = (uint8_t *)malloc(200); assert(photo_state()->cards[0].pixels);
     context_poll = esp_timer_get_time() / 1000000;
     assert(submit(MANIFEST, 0, nullptr)); complete_manifest();
-    job.manifest.count = 1; strcpy(job.manifest.frames[0].id, next);
-    job.manifest.overlay_context_version = target_version;
+    photo_state()->job.manifest.count = 1; strcpy(photo_state()->job.manifest.frames[0].id, next);
+    photo_state()->job.manifest.overlay_context_version = target_version;
     int64_t unchanged_slide = last_slide; tick(nullptr);
-    assert(!context_known && !cards[0].pixels && last_slide == unchanged_slide && overlay);
-    assert(busy && job.kind == CONTEXT && job.version == target_version);
-    job.result = PHOTO_NOT_FOUND; job.complete = true; busy = false; tick(nullptr);
+    assert(!context_known && !photo_state()->cards[0].pixels && last_slide == unchanged_slide && overlay);
+    assert(busy && photo_state()->job.kind == CONTEXT && photo_state()->job.version == target_version);
+    photo_state()->job.result = PHOTO_NOT_FOUND; photo_state()->job.complete = true; busy = false; tick(nullptr);
   }
   // An in-flight v1 context is invalidated immediately on network handoff.
-  current_manifest.overlay_context_version = 1;
-  assert(submit(CONTEXT, 0, nullptr)); unsigned old_network_epoch = job.generation;
+  photo_state()->manifest.overlay_context_version = 1;
+  assert(submit(CONTEXT, 0, nullptr)); unsigned old_network_epoch = photo_state()->job.generation;
   photo_frame_update_network("new-bridge", "new-key"); tick(nullptr);
   assert(!context_known && !manifest_ready && overlay && busy && !strcmp(shown_id, next));
   assert(epoch != old_network_epoch);
-  job.context = {}; job.context.clock_enabled = true; job.result = PHOTO_OK;
-  job.complete = true; busy = false; tick(nullptr);
-  assert(!context_known && overlay && busy && job.kind == MANIFEST);
+  photo_state()->job.context = {}; photo_state()->job.context.clock_enabled = true; photo_state()->job.result = PHOTO_OK;
+  photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(!context_known && overlay && busy && photo_state()->job.kind == MANIFEST);
   // The v2 manifest lacks the retained photo: no context or card can be fetched.
-  complete_manifest(); job.manifest.overlay_context_version = 2; tick(nullptr);
+  complete_manifest(); photo_state()->job.manifest.overlay_context_version = 2; tick(nullptr);
   assert(manifest_ready && !shown_in_manifest() && !context_known && overlay && !busy);
-  context_poll = 0; tick(nullptr); assert(!busy && !cards[0].pixels);
+  context_poll = 0; tick(nullptr); assert(!busy && !photo_state()->cards[0].pixels);
   // Once this same photo is included by the negotiated Bridge, v2 context is allowed.
-  current_manifest.frames[0] = {}; strcpy(current_manifest.frames[0].id, next);
-  tick(nullptr); assert(busy && job.kind == CONTEXT && job.version == 2 && !strcmp(job.bound_frame, next));
-  job.result = PHOTO_NOT_FOUND; job.complete = true; busy = false; tick(nullptr);
+  photo_state()->manifest.frames[0] = {}; strcpy(photo_state()->manifest.frames[0].id, next);
+  tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT && photo_state()->job.version == 2 && !strcmp(photo_state()->job.bound_frame, next));
+  photo_state()->job.result = PHOTO_NOT_FOUND; photo_state()->job.complete = true; busy = false; tick(nullptr);
   // A disabled photo frame retains buffers while the cancelled worker owns them.
   busy = true; web_photos_enabled = false; tick(nullptr);
   assert(buffers[0] && buffers[1]);
@@ -671,106 +866,107 @@ int main() {
       assert(size.x + 34 <= widths[lang * 2 + twelve]);
     }
   }
-  // v3 cards and clock persist while three independent photos change.
+  // v3 photo_state()->cards and clock persist while three independent photos change.
   web_photos_enabled = true; manual_requested = true; retry_after = 0; card_retry = 0; last_poll = fake_seconds;
-  current_manifest = {}; strcpy(current_manifest.state, "ready");
-  current_manifest.scene_context_version = 3; current_manifest.overlay_context_version = 2;
-  current_manifest.count = 3;
-  for (int i = 0; i < 3; ++i) memset(current_manifest.frames[i].id, 'a' + i, 64);
+  photo_state()->manifest = {}; strcpy(photo_state()->manifest.state, "ready");
+  photo_state()->manifest.scene_context_version = 3; photo_state()->manifest.overlay_context_version = 2;
+  photo_state()->manifest.count = 3;
+  for (int i = 0; i < 3; ++i) memset(photo_state()->manifest.frames[i].id, 'a' + i, 64);
   manifest_ready = true; protocol_negotiated = true; last_ready = fake_seconds; tick(nullptr);
-  assert(busy && job.kind == FRAME && !overlay); complete_frame(); tick(nullptr);
-  assert(overlay && busy && job.kind == CONTEXT && job.version == 3);
-  job.context = {}; job.context.version = 3; job.context.server_time = 1793361600;
-  job.context.count = 1; job.context.clock_enabled = true; strcpy(job.context.locale, "en");
-  strcpy(job.context.clock_format, "24h"); strcpy(job.context.timezone, clock_prefs.timezone);
-  strcpy(job.context.blocks[0].kind, "weather"); memset(job.context.blocks[0].id, 'c', 64);
-  job.context.blocks[0].width = 10; job.context.blocks[0].height = 10;
-  job.context.blocks[0].expires_at = 1793362500;
-  job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-  assert(busy && job.kind == CARD); memset(job.staging, 0, 400);
-  job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-  assert(cards[0].pixels && clock_panel);
-  auto *pixels = cards[0].pixels; auto *panel = cards[0].object; auto *clock = clock_panel;
+  assert(busy && photo_state()->job.kind == FRAME && !overlay); complete_frame(); tick(nullptr);
+  assert(overlay && busy && photo_state()->job.kind == CONTEXT && photo_state()->job.version == 3);
+  photo_state()->job.context = {}; photo_state()->job.context.version = 3; photo_state()->job.context.server_time = 1793361600;
+  photo_state()->job.context.count = 1; photo_state()->job.context.clock_enabled = true; strcpy(photo_state()->job.context.locale, "en");
+  strcpy(photo_state()->job.context.clock_format, "24h"); strcpy(photo_state()->job.context.timezone, clock_prefs.timezone);
+  strcpy(photo_state()->job.context.blocks[0].kind, "weather"); memset(photo_state()->job.context.blocks[0].id, 'c', 64);
+  photo_state()->job.context.blocks[0].width = 10; photo_state()->job.context.blocks[0].height = 10;
+  photo_state()->job.context.blocks[0].expires_at = 1793362500;
+  photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(busy && photo_state()->job.kind == CARD); memset(photo_state()->job.staging, 0, 400);
+  photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(photo_state()->cards[0].pixels && clock_panel);
+  auto *pixels = photo_state()->cards[0].pixels; auto *panel = photo_state()->cards[0].object; auto *clock = clock_panel;
   for (int i = 0; i < 3; ++i) {
     fake_seconds += 45; last_ready = fake_seconds; last_poll = fake_seconds; tick(nullptr);
-    assert(busy && job.kind == FRAME); complete_frame(); tick(nullptr);
-    assert(pending.ready && cards[0].pixels == pixels && cards[0].object == panel && clock_panel == clock);
+    assert(busy && photo_state()->job.kind == FRAME); complete_frame(); tick(nullptr);
+    assert(pending.ready && photo_state()->cards[0].pixels == pixels && photo_state()->cards[0].object == panel && clock_panel == clock);
     // A card/context request can remain in flight at the slide deadline.
     if (!busy) { context_poll = 0; tick(nullptr); }
-    assert(busy && job.kind == CONTEXT);
+    assert(busy && photo_state()->job.kind == CONTEXT);
     fake_seconds += 15; last_ready = fake_seconds; last_poll = fake_seconds; tick(nullptr);
-    assert(!pending.ready && cards[0].pixels == pixels && cards[0].object == panel && clock_panel == clock);
-    if (i == 0) { job.context = wanted; job.context.server_time = server_now(); job.result = PHOTO_OK; }
-    else job.result = PHOTO_FAILED;
-    job.complete = true; busy = false; tick(nullptr);
-    assert(cards[0].pixels == pixels && cards[0].object == panel && clock_panel == clock && (!busy || job.kind != CARD));
+    assert(!pending.ready && photo_state()->cards[0].pixels == pixels && photo_state()->cards[0].object == panel && clock_panel == clock);
+    if (i == 0) { photo_state()->job.context = photo_state()->context; photo_state()->job.context.server_time = server_now(); photo_state()->job.result = PHOTO_OK; }
+    else photo_state()->job.result = PHOTO_FAILED;
+    photo_state()->job.complete = true; busy = false; tick(nullptr);
+    assert(photo_state()->cards[0].pixels == pixels && photo_state()->cards[0].object == panel && clock_panel == clock && (!busy || photo_state()->job.kind != CARD));
   }
   // Non-ready photo sources retain independent context polling after negotiation.
-  photo_manifest saved_manifest = current_manifest; saved_manifest.stale = 900; saved_manifest.idle = 300; saved_manifest.interval = 60;
+  photo_manifest saved_manifest = photo_state()->manifest; saved_manifest.stale = 900; saved_manifest.idle = 300; saved_manifest.interval = 60;
   for (const char *state : {"warming", "unavailable"}) {
     assert(submit(MANIFEST, 0, nullptr));
-    job.manifest = saved_manifest; strcpy(job.manifest.state, state); job.manifest.count = 0;
-    job.result = PHOTO_OK; job.complete = true; busy = false;
+    photo_state()->job.manifest = saved_manifest; strcpy(photo_state()->job.manifest.state, state); photo_state()->job.manifest.count = 0;
+    photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false;
     context_poll = esp_timer_get_time() / 1000000; tick(nullptr);
-    assert(protocol_negotiated && !manifest_ready && !busy && cards[0].pixels == pixels && clock_panel == clock);
-    context_poll = 0; tick(nullptr); assert(busy && job.kind == CONTEXT && job.version == 3);
-    job.context = wanted; job.context.server_time = server_now(); job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-    assert(!busy && cards[0].pixels == pixels && clock_panel == clock);
-    assert(submit(MANIFEST, 0, nullptr)); job.manifest = saved_manifest;
-    job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-    assert(manifest_ready && cards[0].pixels == pixels && clock_panel == clock);
+    assert(protocol_negotiated && !manifest_ready && !busy && photo_state()->cards[0].pixels == pixels && clock_panel == clock);
+    context_poll = 0; tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT && photo_state()->job.version == 3);
+    photo_state()->job.context = photo_state()->context; photo_state()->job.context.server_time = server_now(); photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+    assert(!busy && photo_state()->cards[0].pixels == pixels && clock_panel == clock);
+    assert(submit(MANIFEST, 0, nullptr)); photo_state()->job.manifest = saved_manifest;
+    photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+    assert(manifest_ready && photo_state()->cards[0].pixels == pixels && clock_panel == clock);
   }
   // Revoking the shown source frame leaves independent information intact.
-  current_manifest.frames[0] = current_manifest.frames[1]; current_manifest.count = 1;
+  photo_state()->manifest.frames[0] = photo_state()->manifest.frames[1]; photo_state()->manifest.count = 1;
   assert(!shown_in_manifest()); last_poll = fake_seconds; last_ready = fake_seconds;
-  fake_seconds += 45; tick(nullptr); assert(busy && job.kind == FRAME);
-  assert(cards[0].pixels == pixels && cards[0].object == panel && clock_panel == clock);
+  fake_seconds += 45; tick(nullptr); assert(busy && photo_state()->job.kind == FRAME);
+  assert(photo_state()->cards[0].pixels == pixels && photo_state()->cards[0].object == panel && clock_panel == clock);
   complete_frame(); tick(nullptr); fake_seconds += 15; last_ready = fake_seconds; last_poll = fake_seconds; tick(nullptr);
-  assert(cards[0].pixels == pixels && cards[0].object == panel && clock_panel == clock);
-  if (busy) { job.result = PHOTO_FAILED; job.complete = true; busy = false; tick(nullptr); }
+  assert(photo_state()->cards[0].pixels == pixels && photo_state()->cards[0].object == panel && clock_panel == clock);
+  if (busy) { photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
   // OOM during replacement retains the existing unexpired card.
-  context_poll = 0; last_poll = fake_seconds; tick(nullptr); assert(busy && job.kind == CONTEXT);
-  job.context = wanted; job.context.server_time = server_now(); job.context.blocks[0].id[0] = 'f';
-  photo_test_alloc_fail_after = 0; job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-  assert(cards[0].pixels == pixels && cards[0].object == panel && !busy && card_retry > esp_timer_get_time() / 1000000);
+  context_poll = 0; last_poll = fake_seconds; tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT);
+  photo_state()->job.context = photo_state()->context; photo_state()->job.context.server_time = server_now(); photo_state()->job.context.blocks[0].id[0] = 'f';
+  photo_test_alloc_fail_after = 0; photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(photo_state()->cards[0].pixels == pixels && photo_state()->cards[0].object == panel && !busy && card_retry > esp_timer_get_time() / 1000000);
   photo_test_alloc_fail_after = -1;
   // True TTL expires the card but leaves the local clock present.
-  cards[0].meta.expires_at = server_now() + 1; ++fake_seconds; tick(nullptr);
-  assert(!cards[0].pixels && clock_panel == clock);
-  context_poll = 0; last_poll = fake_seconds; tick(nullptr); assert(busy && job.kind == CONTEXT);
-  job.context = {}; job.context.version = 3; job.context.server_time = server_now();
-  job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-  assert(!cards[0].pixels && !cards[1].pixels && !clock_panel);
+  photo_state()->cards[0].meta.expires_at = server_now() + 1; ++fake_seconds; tick(nullptr);
+  assert(!photo_state()->cards[0].pixels && clock_panel == clock);
+  context_poll = 0; last_poll = fake_seconds; tick(nullptr); assert(busy && photo_state()->job.kind == CONTEXT);
+  photo_state()->job.context = {}; photo_state()->job.context.version = 3; photo_state()->job.context.server_time = server_now();
+  photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(!photo_state()->cards[0].pixels && !photo_state()->cards[1].pixels && !clock_panel);
   photo_frame_touch(true); photo_frame_touch(false);
   // Maximum live alpha set plus the largest replacement is below the hard cap.
-  manual_requested = true; assert(allocate_buffers()); publish(0, current_manifest.frames[0].id);
-  wanted = {}; wanted.version = 3; wanted.count = 2; context_known = true;
+  manual_requested = true; assert(allocate_buffers()); publish(0, photo_state()->manifest.frames[0].id);
+  photo_state()->context = {}; photo_state()->context.version = 3; photo_state()->context.count = 2; context_known = true;
   server_anchor = 1793361600; monotonic_anchor = esp_timer_get_time();
-  strcpy(wanted.blocks[0].kind, "weather"); wanted.blocks[0].width = 236; wanted.blocks[0].height = 200;
-  strcpy(wanted.blocks[1].kind, "event"); wanted.blocks[1].width = 456; wanted.blocks[1].height = 112;
+  strcpy(photo_state()->context.blocks[0].kind, "weather"); photo_state()->context.blocks[0].width = 236; photo_state()->context.blocks[0].height = 200;
+  strcpy(photo_state()->context.blocks[1].kind, "event"); photo_state()->context.blocks[1].width = 456; photo_state()->context.blocks[1].height = 112;
   for (int i = 0; i < 2; ++i) {
-    wanted.blocks[i].expires_at = server_now() + 200; cards[i].meta = wanted.blocks[i];
-    cards[i].pixels = (uint8_t *)malloc((size_t)wanted.blocks[i].width * wanted.blocks[i].height * 4); assert(cards[i].pixels);
+    photo_state()->context.blocks[i].expires_at = server_now() + 200; photo_state()->cards[i].meta = photo_state()->context.blocks[i];
+    photo_state()->cards[i].pixels = (uint8_t *)malloc((size_t)photo_state()->context.blocks[i].width * photo_state()->context.blocks[i].height * 4); assert(photo_state()->cards[i].pixels);
   }
-  wanted.blocks[1].id[0] = 'f'; card_retry = 0; context_poll = esp_timer_get_time() / 1000000;
-  sim_pixel_peak = 0; schedule_info(); assert(busy && job.kind == CARD);
+  photo_state()->context.blocks[1].id[0] = 'f'; card_retry = 0; context_poll = esp_timer_get_time() / 1000000;
+  sim_pixel_peak = 0; schedule_info(); assert(busy && photo_state()->job.kind == CARD);
   assert(sim_pixel_peak == 597376 && sim_pixel_peak <= 768u * 1024u);
   std::printf("v3 alpha peak: %zu bytes\n", sim_pixel_peak);
   // A network handoff cannot free worker-owned staging or accept its late result.
-  uint8_t *inflight = job.staging; unsigned old_epoch = job.generation;
+  uint8_t *inflight = photo_state()->job.staging; unsigned old_epoch = photo_state()->job.generation;
   photo_frame_update_network("other-bridge", "new-key"); tick(nullptr);
-  assert(busy && job.staging == inflight && epoch.load() != old_epoch && !context_known);
-  job.result = PHOTO_OK; job.complete = true; busy = false; tick(nullptr);
-  assert(!cards[0].pixels && !cards[1].pixels && !context_known);
+  assert(busy && photo_state()->job.staging == inflight && epoch.load() != old_epoch && !context_known);
+  photo_state()->job.result = PHOTO_OK; photo_state()->job.complete = true; busy = false; tick(nullptr);
+  assert(!photo_state()->cards[0].pixels && !photo_state()->cards[1].pixels && !context_known);
   // A changed Bridge must negotiate a manifest before any v3 information request.
-  assert(!manifest_ready && !protocol_negotiated && busy && job.kind == MANIFEST);
-  job.result = PHOTO_FAILED; job.complete = true; busy = false; tick(nullptr);
+  assert(!manifest_ready && !protocol_negotiated && busy && photo_state()->job.kind == MANIFEST);
+  photo_state()->job.result = PHOTO_FAILED; photo_state()->job.complete = true; busy = false; tick(nullptr);
   assert(!manifest_ready && !protocol_negotiated && !busy && !context_known);
-  retry_after = 0; last_poll = 0; tick(nullptr); assert(busy && job.kind == MANIFEST);
-  complete_manifest(); job.manifest.scene_context_version = 3; tick(nullptr);
-  assert(manifest_ready && busy && (job.kind == FRAME || job.kind == CONTEXT));
-  if (busy) { job.result = PHOTO_CANCELLED; job.complete = true; busy = false; tick(nullptr); }
+  retry_after = 0; last_poll = 0; tick(nullptr); assert(busy && photo_state()->job.kind == MANIFEST);
+  complete_manifest(); photo_state()->job.manifest.scene_context_version = 3; tick(nullptr);
+  assert(manifest_ready && busy && (photo_state()->job.kind == FRAME || photo_state()->job.kind == CONTEXT));
+  if (busy) { photo_state()->job.result = PHOTO_CANCELLED; photo_state()->job.complete = true; busy = false; tick(nullptr); }
   photo_frame_touch(true); photo_frame_touch(false);
+  test_paused_photo_redraw(clock_prefs);
   std::puts("PASS: idle, gestures, stale completion, reader, failure recovery, "
             "slide scheduling, disabled state, OTA acknowledgement and manual button");
 }

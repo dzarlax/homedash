@@ -1,4 +1,5 @@
 #include "photo_frame.h"
+#include "heap_diagnostics.h"
 #include "photo_frame_client.h"
 #include "ui_dashboard.h"
 #include "ui_strings.h"
@@ -15,6 +16,7 @@ void lvgl_port_unlock(void);
 #include "freertos/task.h"
 #include "lvgl.h"
 #include <atomic>
+#include <new>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,14 +39,37 @@ struct job_data {
   photo_diagnostic diagnostic;
   bool complete;
 };
-static job_data job = {};
-static SemaphoreHandle_t mutex;
+struct card_state { photo_overlay_block meta; uint8_t *pixels; lv_image_dsc_t desc; lv_obj_t *object; };
+struct PhotoPayload {
+  job_data job{}, active{}, completed{};
+  photo_manifest manifest{};
+  photo_context context{};
+  card_state cards[3]{};
+};
+// Published once, never moved or freed while the UI/worker can reference it.
+static std::atomic<PhotoPayload *> photo_storage{nullptr};
+static PhotoPayload *photo_state() { return photo_storage.load(std::memory_order_acquire); }
+static int64_t photo_storage_retry_us = 0;
+static lv_timer_t *photo_timer = nullptr;
+static std::atomic<bool> photo_network_ready{false};
+static int64_t photo_worker_retry_us = 0;
+static void reset_job(job_data &value) {
+  value.~job_data();
+  new (&value) job_data{};
+}
+static std::atomic<SemaphoreHandle_t> mutex{nullptr};
+static SemaphoreHandle_t photo_control_mutex() {
+  // Configuration and OTA control must survive optional PSRAM/heap failure.
+  static StaticSemaphore_t storage;
+  static SemaphoreHandle_t handle = xSemaphoreCreateMutexStatic(&storage);
+  return handle;
+}
 static std::atomic<TaskHandle_t> worker{nullptr};
 static std::atomic<unsigned> epoch{1};
 static std::atomic<bool> paused{false}, busy{false};
 static char bridge_url[128], bridge_key[64];
 static char pending_bridge_url[128], pending_bridge_key[64];
-static bool network_update_pending = false;
+static std::atomic<bool> network_update_pending{false};
 static uint8_t *buffers[2] = {};
 static lv_image_dsc_t descriptor[2] = {};
 static lv_obj_t *overlay = nullptr, *image = nullptr;
@@ -74,20 +99,19 @@ static int retry_step = 0, idle_seconds = 300, interval_seconds = 60,
 static bool web_photos_enabled = true;
 static bool web_timing_enabled = false;
 static char shown_id[65] = {};
-static photo_manifest current_manifest = {};
+
 static bool manifest_ready = false, protocol_negotiated = false;
 static bool shown_in_manifest() {
   if (!manifest_ready || !shown_id[0]) return false;
-  for (int i = 0; i < current_manifest.count; ++i)
-    if (!strcmp(shown_id, current_manifest.frames[i].id)) return true;
+  for (int i = 0; i < photo_state()->manifest.count; ++i)
+    if (!strcmp(shown_id, photo_state()->manifest.frames[i].id)) return true;
   return false;
 }
-struct card_state { photo_overlay_block meta; uint8_t *pixels; lv_image_dsc_t desc; lv_obj_t *object; };
-static card_state cards[3] = {};
+
 #ifdef SIMULATOR
 static size_t sim_pixel_peak = 0;
 #endif
-static photo_context wanted = {};
+
 struct pending_photo { bool ready; unsigned generation; int buffer; char id[65]; };
 static pending_photo pending = {};
 static int manual_target = -1;
@@ -96,7 +120,7 @@ static char manual_target_id[65] = {};
 static void discard_pending() { pending = {}; }
 static bool frame_in_manifest(const char *id) {
   if (!manifest_ready) return false;
-  for (int i = 0; i < current_manifest.count; ++i) if (!strcmp(id, current_manifest.frames[i].id)) return true;
+  for (int i = 0; i < photo_state()->manifest.count; ++i) if (!strcmp(id, photo_state()->manifest.frames[i].id)) return true;
   return false;
 }
 static int64_t server_anchor = 0, monotonic_anchor = 0, context_poll = 0, card_retry = 0;
@@ -140,10 +164,23 @@ static void measure_clock_widths(int widths[6]) {
   memcpy(cached, widths, sizeof(cached));
 }
 static int64_t server_now() { return server_anchor + (esp_timer_get_time() - monotonic_anchor) / 1000000; }
+// LVGL invalidates even when HIDDEN or a text style is assigned its old value.
+static void photo_set_visible(lv_obj_t *object, bool visible) {
+  if (!object || lv_obj_has_flag(object, LV_OBJ_FLAG_HIDDEN) == !visible) return;
+  if (visible) lv_obj_clear_flag(object, LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
+}
+static void photo_set_text(lv_obj_t *label, const char *text) {
+  if (strcmp(lv_label_get_text(label), text)) lv_label_set_text(label, text);
+}
+static void photo_set_text_color(lv_obj_t *label, lv_color_t color) {
+  if (!lv_color_eq(lv_obj_get_style_text_color(label, LV_PART_MAIN), color))
+    lv_obj_set_style_text_color(label, color, 0);
+}
 static void clear_card(int i) {
-  if (cards[i].object) lv_obj_delete(cards[i].object);
-  if (cards[i].pixels) { lv_image_cache_drop(&cards[i].desc); free(cards[i].pixels); }
-  cards[i] = {};
+  if (photo_state()->cards[i].object) lv_obj_delete(photo_state()->cards[i].object);
+  if (photo_state()->cards[i].pixels) { lv_image_cache_drop(&photo_state()->cards[i].desc); heap_caps_free(photo_state()->cards[i].pixels); }
+  photo_state()->cards[i] = {};
 }
 static int slot(const char *kind) { return !strcmp(kind, "weather") ? 0 : !strcmp(kind, "event") ? 1 : 2; }
 static void clear_context() {
@@ -157,20 +194,21 @@ static void clear_context() {
   }
   if (clock_panel) lv_obj_delete(clock_panel);
   clock_panel = nullptr;
-  clock_label = date_label = nullptr; last_minute = -1; context_known = false; wanted = {};
+  clock_label = date_label = nullptr; last_minute = -1; context_known = false; photo_state()->context = {};
 }
+static void render_clock();
 static void set_info_hidden(bool hidden) {
   info_hidden = hidden;
-  for (int i = 0; i < 3; ++i) if (cards[i].object) {
-    if (hidden) lv_obj_add_flag(cards[i].object, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_clear_flag(cards[i].object, LV_OBJ_FLAG_HIDDEN);
+  for (int i = 0; i < 3; ++i) if (photo_state()->cards[i].object) {
+    photo_set_visible(photo_state()->cards[i].object, !hidden);
   }
   lv_obj_t *objects[] = {clock_panel, clock_label, date_label,
                          clock_shadow[0], clock_shadow[1], clock_shadow[2], clock_shadow[3],
                          date_shadow[0], date_shadow[1], date_shadow[2], date_shadow[3]};
-  for (lv_obj_t *object : objects) if (object) {
-    if (hidden) lv_obj_add_flag(object, LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_clear_flag(object, LV_OBJ_FLAG_HIDDEN);
+  if (hidden) {
+    for (lv_obj_t *object : objects) photo_set_visible(object, false);
+  } else {
+    render_clock(); // Recheck time and timezone before revealing the clock.
   }
 }
 static void clear_controls() {
@@ -202,21 +240,20 @@ static void update_controls() {
   const int button_y = load_error ? 32 : 18;
   for (int i = 0; i < 6; ++i) {
     bool visible = i < count;
-    if (visible) lv_obj_clear_flag(control_buttons[i], LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(control_buttons[i], LV_OBJ_FLAG_HIDDEN);
+    photo_set_visible(control_buttons[i], visible);
     if (!visible) continue;
     int action = (i == count - 1) ? 5 : i;
     lv_obj_set_pos(control_buttons[i], margin + i * (button_width + gap), button_y);
     lv_obj_set_size(control_buttons[i], button_width, 48);
-    lv_label_set_text(control_labels[i], control_caption(action));
-    lv_obj_center(control_labels[i]);
+    photo_set_text(control_labels[i], control_caption(action));
   }
   if (load_error) {
-    lv_obj_clear_flag(control_status, LV_OBJ_FLAG_HIDDEN);
-    lv_label_set_text(control_status, ui_text("Не удалось загрузить фото"));
+    photo_set_visible(control_status, true);
+    photo_set_text(control_status, ui_text("Не удалось загрузить фото"));
     lv_obj_set_width(control_status, bar_width - 2 * margin);
-    lv_obj_set_style_text_align(control_status, LV_TEXT_ALIGN_CENTER, 0);
-  } else lv_obj_add_flag(control_status, LV_OBJ_FLAG_HIDDEN);
+    if (lv_obj_get_style_text_align(control_status, LV_PART_MAIN) != LV_TEXT_ALIGN_CENTER)
+      lv_obj_set_style_text_align(control_status, LV_TEXT_ALIGN_CENTER, 0);
+  } else photo_set_visible(control_status, false);
   controls_raise();
 }
 static void show_controls() {
@@ -252,6 +289,7 @@ static void show_controls() {
       lv_obj_set_style_text_color(control_labels[i], lv_color_hex(0xffffff), 0);
       lv_obj_set_style_text_font(control_labels[i], &font_montserrat_16_cyr, 0);
       lv_obj_set_style_text_align(control_labels[i], LV_TEXT_ALIGN_CENTER, 0);
+      lv_obj_center(control_labels[i]);
     }
   }
   controls_visible = true;
@@ -259,14 +297,14 @@ static void show_controls() {
   update_controls();
 }
 static void render_clock() {
-  if (wanted.version == 3 && !wanted.clock_enabled && clock_panel) { lv_obj_delete(clock_panel); clock_panel = nullptr; }
-  if (!overlay || !context_known || !wanted.clock_enabled || !ui_dashboard_timezone_matches(wanted.timezone, confirmed_posix_timezone) || strcmp(confirmed_timezone, wanted.timezone)) {
-    if (clock_panel) lv_obj_add_flag(clock_panel, LV_OBJ_FLAG_HIDDEN);
-    if (clock_label) lv_obj_add_flag(clock_label, LV_OBJ_FLAG_HIDDEN);
-    if (date_label) lv_obj_add_flag(date_label, LV_OBJ_FLAG_HIDDEN);
+  if (photo_state()->context.version == 3 && !photo_state()->context.clock_enabled && clock_panel) { lv_obj_delete(clock_panel); clock_panel = nullptr; }
+  if (!overlay || !context_known || !photo_state()->context.clock_enabled || !ui_dashboard_timezone_matches(photo_state()->context.timezone, confirmed_posix_timezone) || strcmp(confirmed_timezone, photo_state()->context.timezone)) {
+    photo_set_visible(clock_panel, false);
+    photo_set_visible(clock_label, false);
+    photo_set_visible(date_label, false);
     for (int i = 0; i < 4; ++i) {
-      if (clock_shadow[i]) lv_obj_add_flag(clock_shadow[i], LV_OBJ_FLAG_HIDDEN);
-      if (date_shadow[i]) lv_obj_add_flag(date_shadow[i], LV_OBJ_FLAG_HIDDEN);
+      photo_set_visible(clock_shadow[i], false);
+      photo_set_visible(date_shadow[i], false);
     }
     return;
   }
@@ -277,16 +315,16 @@ static void render_clock() {
 #endif
   struct tm t = {};
   if (wall < 1577836800 || !localtime_r(&wall, &t)) {
-    if (clock_panel) lv_obj_add_flag(clock_panel, LV_OBJ_FLAG_HIDDEN);
-    if (clock_label) lv_obj_add_flag(clock_label, LV_OBJ_FLAG_HIDDEN);
-    if (date_label) lv_obj_add_flag(date_label, LV_OBJ_FLAG_HIDDEN);
+    photo_set_visible(clock_panel, false);
+    photo_set_visible(clock_label, false);
+    photo_set_visible(date_label, false);
     for (int i = 0; i < 4; ++i) {
-      if (clock_shadow[i]) lv_obj_add_flag(clock_shadow[i], LV_OBJ_FLAG_HIDDEN);
-      if (date_shadow[i]) lv_obj_add_flag(date_shadow[i], LV_OBJ_FLAG_HIDDEN);
+      photo_set_visible(clock_shadow[i], false);
+      photo_set_visible(date_shadow[i], false);
     }
     return;
   }
-  if (wanted.version == 3 && !clock_panel) {
+  if (photo_state()->context.version == 3 && !clock_panel) {
     clock_panel = lv_obj_create(overlay); lv_obj_remove_style_all(clock_panel);
     lv_obj_set_pos(clock_panel, 24, 448); lv_obj_set_height(clock_panel, 128);
     lv_obj_set_style_bg_color(clock_panel, lv_color_hex(0x000000), 0);
@@ -300,8 +338,8 @@ static void render_clock() {
   }
   if (clock_panel) {
     int widths[6]; measure_clock_widths(widths);
-    lv_obj_set_width(clock_panel, widths[language_index(wanted.locale) * 2 + (!strcmp(wanted.clock_format, "12h") ? 1 : 0)]);
-    lv_obj_clear_flag(clock_panel, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_width(clock_panel, widths[language_index(photo_state()->context.locale) * 2 + (!strcmp(photo_state()->context.clock_format, "12h") ? 1 : 0)]);
+    photo_set_visible(clock_panel, !info_hidden);
   }
   if (!clock_label) {
     static const int dx[4] = {-1, 1, 0, 0}, dy[4] = {0, 0, -1, 1};
@@ -320,26 +358,26 @@ static void render_clock() {
     lv_obj_set_pos(clock_label, 38, 475); lv_obj_set_pos(date_label, 40, 558);
     last_minute = -1;
   }
-  int clock_y = wanted.version == 3 ? 463 : 475, date_y = wanted.version == 3 ? 546 : 558;
+  int clock_y = photo_state()->context.version == 3 ? 463 : 475, date_y = photo_state()->context.version == 3 ? 546 : 558;
   static const int dx[4] = {-1, 1, 0, 0}, dy[4] = {0, 0, -1, 1};
   lv_obj_set_pos(clock_label, 38, clock_y); lv_obj_set_pos(date_label, 40, date_y);
   for (int i = 0; i < 4; ++i) { lv_obj_set_pos(clock_shadow[i], 38 + dx[i], clock_y + dy[i]); lv_obj_set_pos(date_shadow[i], 40 + dx[i], date_y + dy[i]); }
-  bool dark = wanted.version == 2 && !strcmp(wanted.tone, "dark");
-  lv_obj_set_style_text_color(clock_label, lv_color_hex(dark ? 0x111111 : 0xffffff), 0);
-  lv_obj_set_style_text_color(date_label, lv_color_hex(dark ? 0x111111 : 0xffffff), 0);
+  bool dark = photo_state()->context.version == 2 && !strcmp(photo_state()->context.tone, "dark");
+  photo_set_text_color(clock_label, lv_color_hex(dark ? 0x111111 : 0xffffff));
+  photo_set_text_color(date_label, lv_color_hex(dark ? 0x111111 : 0xffffff));
   for (int i = 0; i < 4; ++i) {
-    lv_obj_set_style_text_color(clock_shadow[i], lv_color_hex(dark ? 0xffffff : 0x000000), 0);
-    lv_obj_set_style_text_color(date_shadow[i], lv_color_hex(dark ? 0xffffff : 0x000000), 0);
-    lv_obj_clear_flag(clock_shadow[i], LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(date_shadow[i], LV_OBJ_FLAG_HIDDEN);
+    photo_set_text_color(clock_shadow[i], lv_color_hex(dark ? 0xffffff : 0x000000));
+    photo_set_text_color(date_shadow[i], lv_color_hex(dark ? 0xffffff : 0x000000));
+    photo_set_visible(clock_shadow[i], !info_hidden); photo_set_visible(date_shadow[i], !info_hidden);
   }
-  lv_obj_clear_flag(clock_label, LV_OBJ_FLAG_HIDDEN); lv_obj_clear_flag(date_label, LV_OBJ_FLAG_HIDDEN);
+  photo_set_visible(clock_label, !info_hidden); photo_set_visible(date_label, !info_hidden);
   int minute = t.tm_yday * 1440 + t.tm_hour * 60 + t.tm_min;
   if (last_minute == minute) return;
   last_minute = minute; char buf[128];
-  format_time(buf, sizeof(buf), t.tm_hour, t.tm_min, !strcmp(wanted.clock_format, "12h"));
-  lv_label_set_text(clock_label, buf); for (auto *label : clock_shadow) lv_label_set_text(label, buf);
-  format_date(buf, sizeof(buf), language_index(wanted.locale), t.tm_mday, t.tm_wday, t.tm_mon);
-  lv_label_set_text(date_label, buf); for (auto *label : date_shadow) lv_label_set_text(label, buf);
+  format_time(buf, sizeof(buf), t.tm_hour, t.tm_min, !strcmp(photo_state()->context.clock_format, "12h"));
+  photo_set_text(clock_label, buf); for (auto *label : clock_shadow) photo_set_text(label, buf);
+  format_date(buf, sizeof(buf), language_index(photo_state()->context.locale), t.tm_mday, t.tm_wday, t.tm_mon);
+  photo_set_text(date_label, buf); for (auto *label : date_shadow) photo_set_text(label, buf);
 }
 
 // UI-owned override; cleared by the next physical touch or OTA handoff.
@@ -375,6 +413,7 @@ static void detach() {
     lv_obj_delete(overlay);
     overlay = nullptr;
     image = nullptr;
+    ui_dashboard_set_photo_active(false);
   }
   if (displayed >= 0) {
     lv_image_cache_drop(&descriptor[displayed]);
@@ -385,7 +424,7 @@ static void detach() {
 static void free_buffers() {
   detach();
   for (auto &b : buffers) {
-    free(b);
+    heap_caps_free(b);
     b = nullptr;
   }
 }
@@ -404,7 +443,7 @@ static bool allocate_buffers() {
   return true;
 }
 static void publish(int index, const char *id) {
-  if (strcmp(shown_id, id) && current_manifest.scene_context_version != 3) { clear_context(); context_poll = 0; card_retry = 0; }
+  if (strcmp(shown_id, id) && photo_state()->manifest.scene_context_version != 3) { clear_context(); context_poll = 0; card_retry = 0; }
   if (!overlay) {
     ui_dashboard_cancel_brightness_test();
     ui_dashboard_hide_sensitive();
@@ -430,6 +469,7 @@ static void publish(int index, const char *id) {
   if (displayed >= 0 && displayed != index)
     lv_image_cache_drop(&descriptor[displayed]);
   displayed = index;
+  ui_dashboard_set_photo_active(true);
   strncpy(shown_id, id, 64);
   shown_id[64] = 0;
   last_slide = now();
@@ -441,54 +481,88 @@ static void publish(int index, const char *id) {
     manual_target_id[0] = 0;
   }
 }
+static void worker_task(void *);
+static bool ensure_photo_storage() {
+  if (photo_state()) return true;
+  int64_t t = esp_timer_get_time();
+  if (t < photo_storage_retry_us) return false;
+  photo_storage_retry_us = t + 30000000;
+  if (!mutex.load()) mutex.store(photo_control_mutex());
+  if (!mutex.load()) return false;
+  void *raw = heap_caps_malloc(sizeof(PhotoPayload), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!raw) return false;
+  auto *created = new (raw) PhotoPayload;
+  photo_storage.store(created, std::memory_order_release);
+  return true;
+}
+static void ensure_photo_worker() {
+  if (!photo_state() || !mutex.load() || !photo_network_ready.load(std::memory_order_acquire) || worker.load()) return;
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  int64_t t = esp_timer_get_time();
+  if (!paused.load() && !network_update_pending.load() && !worker.load() && t >= photo_worker_retry_us) {
+    photo_worker_retry_us = t + 30000000;
+    TaskHandle_t handle = nullptr;
+    if (xTaskCreatePinnedToCore(worker_task, "photo", 12 * 1024, nullptr, 0, &handle, 0) == pdPASS)
+      worker.store(handle, std::memory_order_release);
+  }
+  xSemaphoreGive(mutex);
+}
+static void process_photo_job() {
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  job_data &local = photo_state()->active;
+  local = photo_state()->job;
+  xSemaphoreGive(mutex);
+  photo_result result = PHOTO_CANCELLED;
+  if (!cancelled(&local.generation)) {
+    if (local.kind == MANIFEST)
+      result = photo_fetch_manifest(bridge_url, bridge_key, &local.manifest,
+                                    cancelled, &local.generation, &local.diagnostic);
+    else if (local.kind == CONTEXT)
+      result = photo_fetch_context(bridge_url, bridge_key, &local.context, cancelled, &local.generation, &local.diagnostic, local.version, local.bound_frame);
+    else if (local.kind == CARD)
+      result = photo_fetch_overlay(bridge_url, bridge_key, &local.card, local.staging, cancelled, &local.generation, &local.diagnostic, local.version);
+    else if (local.kind == FRAME)
+      result = photo_fetch_pixels(bridge_url, bridge_key, &local.frame,
+                                  buffers[local.buffer], cancelled,
+                                  &local.generation, &local.diagnostic);
+  }
+  log_stack_snapshot("photo_operation_done");
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  local.result = result;
+  local.complete = true;
+  photo_state()->job = local;
+  local.staging = nullptr; // Ownership returned to the completed handoff.
+  busy.store(false);
+  xSemaphoreGive(mutex);
+}
 static void worker_task(void *) {
+  log_stack_snapshot("photo_worker");
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    xSemaphoreTake(mutex, portMAX_DELAY);
-    job_data local = job;
-    xSemaphoreGive(mutex);
-    photo_result result = PHOTO_CANCELLED;
-    if (!cancelled(&local.generation)) {
-      if (local.kind == MANIFEST)
-        result = photo_fetch_manifest(bridge_url, bridge_key, &local.manifest,
-                                      cancelled, &local.generation, &local.diagnostic);
-      else if (local.kind == CONTEXT)
-        result = photo_fetch_context(bridge_url, bridge_key, &local.context, cancelled, &local.generation, &local.diagnostic, local.version, local.bound_frame);
-      else if (local.kind == CARD)
-        result = photo_fetch_overlay(bridge_url, bridge_key, &local.card, local.staging, cancelled, &local.generation, &local.diagnostic, local.version);
-      else if (local.kind == FRAME)
-        result = photo_fetch_pixels(bridge_url, bridge_key, &local.frame,
-                                    buffers[local.buffer], cancelled,
-                                    &local.generation, &local.diagnostic);
-    }
-    xSemaphoreTake(mutex, portMAX_DELAY);
-    local.result = result;
-    local.complete = true;
-    job = local;
-    busy.store(false);
-    xSemaphoreGive(mutex);
+    process_photo_job();
   }
 }
+
 static bool submit(job_kind kind, int index, const photo_frame_entry *entry, const photo_overlay_block *card = nullptr, uint8_t *staging = nullptr, const char *bound = nullptr) {
   TaskHandle_t target = worker.load(std::memory_order_acquire);
   if (!mutex || !target || paused.load() || busy.load())
     return false;
   xSemaphoreTake(mutex, portMAX_DELAY);
-  if (job.complete || busy.load() || paused.load()) {
+  if (photo_state()->job.complete || busy.load() || paused.load() || network_update_pending.load()) {
     xSemaphoreGive(mutex);
     return false;
   }
-  job = {};
-  job.kind = kind;
-  job.generation = epoch.load();
-  job.request_start_us = esp_timer_get_time();
-  job.buffer = index;
-  job.version = current_manifest.scene_context_version == 3 ? 3 : current_manifest.overlay_context_version == 2 ? 2 : 1;
-  if (kind == CONTEXT || kind == CARD) strncpy(job.bound_frame, bound ? bound : shown_id, 64);
+  reset_job(photo_state()->job);
+  photo_state()->job.kind = kind;
+  photo_state()->job.generation = epoch.load();
+  photo_state()->job.request_start_us = esp_timer_get_time();
+  photo_state()->job.buffer = index;
+  photo_state()->job.version = photo_state()->manifest.scene_context_version == 3 ? 3 : photo_state()->manifest.overlay_context_version == 2 ? 2 : 1;
+  if (kind == CONTEXT || kind == CARD) strncpy(photo_state()->job.bound_frame, bound ? bound : shown_id, 64);
   if (entry)
-    job.frame = *entry;
-  if (card) job.card = *card;
-  job.staging = staging;
+    photo_state()->job.frame = *entry;
+  if (card) photo_state()->job.card = *card;
+  photo_state()->job.staging = staging;
   busy.store(true);
   xSemaphoreGive(mutex);
   xTaskNotifyGive(target);
@@ -502,12 +576,12 @@ static void retry() {
     retry_step++;
 }
 static int frame_index(const char *id) {
-  for (int i = 0; i < current_manifest.count; ++i)
-    if (!strcmp(id, current_manifest.frames[i].id)) return i;
+  for (int i = 0; i < photo_state()->manifest.count; ++i)
+    if (!strcmp(id, photo_state()->manifest.frames[i].id)) return i;
   return -1;
 }
 static void request_navigation(int direction) {
-  if (!manifest_ready || current_manifest.count <= 0) {
+  if (!manifest_ready || photo_state()->manifest.count <= 0) {
     load_error = true;
     last_poll = 0;
     retry_after = 0;
@@ -516,8 +590,8 @@ static void request_navigation(int direction) {
   }
   int base = manual_target_pending ? frame_index(manual_target_id) : frame_index(shown_id);
   if (base < 0) base = direction > 0 ? -1 : 0;
-  manual_target = (base + direction + current_manifest.count) % current_manifest.count;
-  strncpy(manual_target_id, current_manifest.frames[manual_target].id, 64);
+  manual_target = (base + direction + photo_state()->manifest.count) % photo_state()->manifest.count;
+  strncpy(manual_target_id, photo_state()->manifest.frames[manual_target].id, 64);
   manual_target_id[64] = 0;
   if (overlay && !strcmp(shown_id, manual_target_id)) {
     // Returning to the visible frame supersedes any in-flight request just as
@@ -655,29 +729,31 @@ static bool process_photo_touch(bool pressed, int x, int y) {
   return true;
 }
 static void schedule_info() {
-  if (overlay && !network_update_pending && ((current_manifest.scene_context_version == 3 && protocol_negotiated) || shown_in_manifest()) && !busy.load() && (context_poll == 0 || esp_timer_get_time() / 1000000 - context_poll >= 60)) {
+  if (overlay && !network_update_pending && ((photo_state()->manifest.scene_context_version == 3 && protocol_negotiated) || shown_in_manifest()) && !busy.load() && (context_poll == 0 || esp_timer_get_time() / 1000000 - context_poll >= 60)) {
     if (submit(CONTEXT, 0, nullptr)) context_poll = esp_timer_get_time() / 1000000;
   }
-  if (overlay && !network_update_pending && ((current_manifest.scene_context_version == 3 && protocol_negotiated) || shown_in_manifest()) && context_known && !busy.load() && esp_timer_get_time() / 1000000 >= card_retry) {
-    for (int i = 0; i < wanted.count; ++i) {
-      photo_overlay_block &b = wanted.blocks[i]; int n = slot(b.kind);
-      if (b.expires_at <= server_now() || (cards[n].pixels && !strcmp(cards[n].meta.id, b.id) && !strcmp(cards[n].meta.sha256, b.sha256) && cards[n].meta.width == b.width && cards[n].meta.height == b.height)) continue;
-      size_t bytes = (size_t)b.width * b.height * (current_manifest.scene_context_version == 3 ? 4 : 2);
+  if (overlay && !network_update_pending && ((photo_state()->manifest.scene_context_version == 3 && protocol_negotiated) || shown_in_manifest()) && context_known && !busy.load() && esp_timer_get_time() / 1000000 >= card_retry) {
+    for (int i = 0; i < photo_state()->context.count; ++i) {
+      photo_overlay_block &b = photo_state()->context.blocks[i]; int n = slot(b.kind);
+      if (b.expires_at <= server_now() || (photo_state()->cards[n].pixels && !strcmp(photo_state()->cards[n].meta.id, b.id) && !strcmp(photo_state()->cards[n].meta.sha256, b.sha256) && photo_state()->cards[n].meta.width == b.width && photo_state()->cards[n].meta.height == b.height)) continue;
+      size_t bytes = (size_t)b.width * b.height * (photo_state()->manifest.scene_context_version == 3 ? 4 : 2);
       size_t live = 0;
-      for (int j = 0; j < 3; ++j) if (cards[j].pixels)
-        live += (size_t)cards[j].meta.width * cards[j].meta.height * (current_manifest.scene_context_version == 3 ? 4 : 2);
+      for (int j = 0; j < 3; ++j) if (photo_state()->cards[j].pixels)
+        live += (size_t)photo_state()->cards[j].meta.width * photo_state()->cards[j].meta.height * (photo_state()->manifest.scene_context_version == 3 ? 4 : 2);
       uint8_t *staging = live + bytes <= 768u * 1024u ? (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : nullptr;
       if (!staging) { card_retry = esp_timer_get_time() / 1000000 + 60; break; }
 #ifdef SIMULATOR
       if (live + bytes > sim_pixel_peak) sim_pixel_peak = live + bytes;
 #endif
-      if (!submit(CARD, 0, nullptr, &b, staging)) free(staging);
+      if (!submit(CARD, 0, nullptr, &b, staging)) heap_caps_free(staging);
       break;
     }
   }
 }
 static void tick(lv_timer_t *) {
-  if (!mutex || paused.load() || voice_active)
+  if (paused.load()) return;
+  if (!ensure_photo_storage()) return;
+  if (!mutex || voice_active)
     return;
   xSemaphoreTake(mutex, portMAX_DELAY);
   if (network_update_pending) {
@@ -692,9 +768,10 @@ static void tick(lv_timer_t *) {
     }
   }
   xSemaphoreGive(mutex);
+  ensure_photo_worker();
   if (!web_photos_enabled) {
     xSemaphoreTake(mutex, portMAX_DELAY);
-    if (job.complete) { if (job.staging) free(job.staging); job = {}; }
+    if (photo_state()->job.complete) { if (photo_state()->job.staging) heap_caps_free(photo_state()->job.staging); reset_job(photo_state()->job); }
     xSemaphoreGive(mutex);
     manual_requested = false;
     if (busy.load()) return;
@@ -702,12 +779,14 @@ static void tick(lv_timer_t *) {
     manifest_ready = false;
     return;
   }
-  job_data result = {};
+  job_data &result = photo_state()->completed;
+  reset_job(result);
   bool completed = false;
   xSemaphoreTake(mutex, portMAX_DELAY);
-  if (job.complete) {
-    result = job;
-    job.complete = false;
+  if (photo_state()->job.complete) {
+    result = photo_state()->job;
+    photo_state()->job.staging = nullptr; // Move staging ownership to this UI result.
+    photo_state()->job.complete = false;
     completed = true;
   }
   xSemaphoreGive(mutex);
@@ -723,17 +802,17 @@ static void tick(lv_timer_t *) {
         int64_t anchor = result.context.server_time + (esp_timer_get_time() - result.request_start_us) / 1000000;
         if (context_known && anchor < server_now()) anchor = server_now();
         server_anchor = anchor; monotonic_anchor = esp_timer_get_time();
-        bool clock_changed = !context_known || wanted.clock_enabled != result.context.clock_enabled ||
-          strcmp(wanted.locale, result.context.locale) || strcmp(wanted.clock_format, result.context.clock_format) ||
-          strcmp(wanted.timezone, result.context.timezone) || strcmp(wanted.tone, result.context.tone);
-        wanted = result.context; context_known = true;
+        bool clock_changed = !context_known || photo_state()->context.clock_enabled != result.context.clock_enabled ||
+          strcmp(photo_state()->context.locale, result.context.locale) || strcmp(photo_state()->context.clock_format, result.context.clock_format) ||
+          strcmp(photo_state()->context.timezone, result.context.timezone) || strcmp(photo_state()->context.tone, result.context.tone);
+        photo_state()->context = result.context; context_known = true;
         if (clock_changed) last_minute = -1;
         bool present[3] = {};
-        for (int i = 0; i < wanted.count; ++i) {
-          int n = slot(wanted.blocks[i].kind); present[n] = true;
-          if (wanted.blocks[i].expires_at <= server_now()) clear_card(n);
-          else if (cards[n].pixels && !strcmp(cards[n].meta.id, wanted.blocks[i].id) && !strcmp(cards[n].meta.sha256, wanted.blocks[i].sha256) && cards[n].meta.width == wanted.blocks[i].width && cards[n].meta.height == wanted.blocks[i].height) {
-            cards[n].meta = wanted.blocks[i]; lv_obj_set_pos(cards[n].object, cards[n].meta.x, cards[n].meta.y);
+        for (int i = 0; i < photo_state()->context.count; ++i) {
+          int n = slot(photo_state()->context.blocks[i].kind); present[n] = true;
+          if (photo_state()->context.blocks[i].expires_at <= server_now()) clear_card(n);
+          else if (photo_state()->cards[n].pixels && !strcmp(photo_state()->cards[n].meta.id, photo_state()->context.blocks[i].id) && !strcmp(photo_state()->cards[n].meta.sha256, photo_state()->context.blocks[i].sha256) && photo_state()->cards[n].meta.width == photo_state()->context.blocks[i].width && photo_state()->cards[n].meta.height == photo_state()->context.blocks[i].height) {
+            photo_state()->cards[n].meta = photo_state()->context.blocks[i]; lv_obj_set_pos(photo_state()->cards[n].object, photo_state()->cards[n].meta.x, photo_state()->cards[n].meta.y);
           }
         }
         for (int i = 0; i < 3; ++i) if (!present[i]) clear_card(i);
@@ -743,31 +822,31 @@ static void tick(lv_timer_t *) {
       int n = slot(result.card.kind);
       if (result.result == PHOTO_OK && overlay && context_known && result.card.expires_at > server_now()) {
         bool current = false;
-        for (int i = 0; i < wanted.count; ++i) if (!strcmp(wanted.blocks[i].id, result.card.id) && !strcmp(wanted.blocks[i].sha256, result.card.sha256) && wanted.blocks[i].width == result.card.width && wanted.blocks[i].height == result.card.height && wanted.blocks[i].expires_at > server_now()) current = true;
+        for (int i = 0; i < photo_state()->context.count; ++i) if (!strcmp(photo_state()->context.blocks[i].id, result.card.id) && !strcmp(photo_state()->context.blocks[i].sha256, result.card.sha256) && photo_state()->context.blocks[i].width == result.card.width && photo_state()->context.blocks[i].height == result.card.height && photo_state()->context.blocks[i].expires_at > server_now()) current = true;
         if (current) {
-          clear_card(n); cards[n].meta = result.card; cards[n].pixels = result.staging; result.staging = nullptr;
-          lv_image_dsc_t &d = cards[n].desc; d.header.magic = LV_IMAGE_HEADER_MAGIC; d.header.cf = result.version == 3 ? LV_COLOR_FORMAT_ARGB8888 : LV_COLOR_FORMAT_RGB565;
+          clear_card(n); photo_state()->cards[n].meta = result.card; photo_state()->cards[n].pixels = result.staging; result.staging = nullptr;
+          lv_image_dsc_t &d = photo_state()->cards[n].desc; d.header.magic = LV_IMAGE_HEADER_MAGIC; d.header.cf = result.version == 3 ? LV_COLOR_FORMAT_ARGB8888 : LV_COLOR_FORMAT_RGB565;
           int pixel_bytes = result.version == 3 ? 4 : 2;
           d.header.w = result.card.width; d.header.h = result.card.height; d.header.stride = result.card.width * pixel_bytes;
-          d.data_size = (size_t)result.card.width * result.card.height * pixel_bytes; d.data = cards[n].pixels;
-          cards[n].object = lv_obj_create(overlay); lv_obj_remove_style_all(cards[n].object);
-          lv_obj_set_size(cards[n].object, result.card.width, result.card.height);
+          d.data_size = (size_t)result.card.width * result.card.height * pixel_bytes; d.data = photo_state()->cards[n].pixels;
+          photo_state()->cards[n].object = lv_obj_create(overlay); lv_obj_remove_style_all(photo_state()->cards[n].object);
+          lv_obj_set_size(photo_state()->cards[n].object, result.card.width, result.card.height);
           if (result.version == 3) {
-            lv_obj_set_style_bg_color(cards[n].object, lv_color_hex(0x000000), 0);
-            lv_obj_set_style_bg_opa(cards[n].object, 69, 0);
-            lv_obj_set_style_border_color(cards[n].object, lv_color_hex(0xffffff), 0);
-            lv_obj_set_style_border_opa(cards[n].object, 82, 0);
-            lv_obj_set_style_border_width(cards[n].object, 1, 0);
-            lv_obj_set_style_radius(cards[n].object, 16, 0);
+            lv_obj_set_style_bg_color(photo_state()->cards[n].object, lv_color_hex(0x000000), 0);
+            lv_obj_set_style_bg_opa(photo_state()->cards[n].object, 69, 0);
+            lv_obj_set_style_border_color(photo_state()->cards[n].object, lv_color_hex(0xffffff), 0);
+            lv_obj_set_style_border_opa(photo_state()->cards[n].object, 82, 0);
+            lv_obj_set_style_border_width(photo_state()->cards[n].object, 1, 0);
+            lv_obj_set_style_radius(photo_state()->cards[n].object, 16, 0);
           } else if (result.version == 1) {
-            lv_obj_set_style_radius(cards[n].object, 3, 0);
-            lv_obj_set_style_clip_corner(cards[n].object, true, 0);
+            lv_obj_set_style_radius(photo_state()->cards[n].object, 3, 0);
+            lv_obj_set_style_clip_corner(photo_state()->cards[n].object, true, 0);
           }
-          lv_obj_clear_flag(cards[n].object, LV_OBJ_FLAG_SCROLLABLE);
-          lv_obj_clear_flag(cards[n].object, LV_OBJ_FLAG_CLICKABLE);
-          lv_obj_t *card_image = lv_image_create(cards[n].object);
+          lv_obj_clear_flag(photo_state()->cards[n].object, LV_OBJ_FLAG_SCROLLABLE);
+          lv_obj_clear_flag(photo_state()->cards[n].object, LV_OBJ_FLAG_CLICKABLE);
+          lv_obj_t *card_image = lv_image_create(photo_state()->cards[n].object);
           lv_image_set_src(card_image, &d); lv_obj_set_pos(card_image, 0, 0);
-          lv_obj_set_pos(cards[n].object, result.card.x, result.card.y);
+          lv_obj_set_pos(photo_state()->cards[n].object, result.card.x, result.card.y);
           for (int i = 0; i < 4; ++i) {
             if (clock_shadow[i]) lv_obj_move_foreground(clock_shadow[i]);
             if (date_shadow[i]) lv_obj_move_foreground(date_shadow[i]);
@@ -784,9 +863,9 @@ static void tick(lv_timer_t *) {
         interval_seconds = m.interval;
       }
       stale_seconds = m.stale;
-      if (!strcmp(m.state, "ready") || m.scene_context_version == 3 || current_manifest.scene_context_version == 3) {
-        if (current_manifest.overlay_context_version != m.overlay_context_version || current_manifest.scene_context_version != m.scene_context_version) { discard_pending(); clear_context(); context_poll = 0; }
-        current_manifest = m;
+      if (!strcmp(m.state, "ready") || m.scene_context_version == 3 || photo_state()->manifest.scene_context_version == 3) {
+        if (photo_state()->manifest.overlay_context_version != m.overlay_context_version || photo_state()->manifest.scene_context_version != m.scene_context_version) { discard_pending(); clear_context(); context_poll = 0; }
+        photo_state()->manifest = m;
       }
       protocol_negotiated = true;
       eligible = !physical_down && !ui_dashboard_reader_open() &&
@@ -838,9 +917,9 @@ static void tick(lv_timer_t *) {
       if (result.kind == FRAME || result.kind == MANIFEST) load_error = overlay != nullptr;
     }
   }
-  if (completed && result.staging) free(result.staging);
+  if (completed && result.staging) { heap_caps_free(result.staging); result.staging = nullptr; }
   if (overlay && context_known) {
-    for (int i = 0; i < 3; ++i) if (cards[i].pixels && cards[i].meta.expires_at <= server_now()) clear_card(i);
+    for (int i = 0; i < 3; ++i) if (photo_state()->cards[i].pixels && photo_state()->cards[i].meta.expires_at <= server_now()) clear_card(i);
     render_clock();
   }
   if (info_hidden) set_info_hidden(true);
@@ -873,28 +952,28 @@ static void tick(lv_timer_t *) {
       manual_requested = false;
     }
   }
-  if (current_manifest.scene_context_version != 3) schedule_info();
+  if (photo_state()->manifest.scene_context_version != 3) schedule_info();
   if (eligible && !busy.load() && t >= retry_after &&
       (last_poll == 0 || t - last_poll >= 60)) {
     if (submit(MANIFEST, 0, nullptr))
       last_poll = t;
   }
-  if (current_manifest.scene_context_version != 3 && eligible && manifest_ready && !busy.load() && t >= retry_after &&
-      current_manifest.count > 0 &&
+  if (photo_state()->manifest.scene_context_version != 3 && eligible && manifest_ready && !busy.load() && t >= retry_after &&
+      photo_state()->manifest.count > 0 &&
       (manual_target_pending || retry_requested || !overlay || (!slideshow_paused && t - last_slide >= interval_seconds))) {
     int next_frame = 0;
     if (manual_target_pending) next_frame = manual_target;
     else if (overlay) {
       int current = -1;
-      for (int i = 0; i < current_manifest.count; i++)
-        if (!strcmp(shown_id, current_manifest.frames[i].id)) {
+      for (int i = 0; i < photo_state()->manifest.count; i++)
+        if (!strcmp(shown_id, photo_state()->manifest.frames[i].id)) {
           current = i;
           break;
         }
       if (current >= 0)
-        next_frame = (current + 1) % current_manifest.count;
+        next_frame = (current + 1) % photo_state()->manifest.count;
     }
-    const photo_frame_entry *entry = &current_manifest.frames[next_frame];
+    const photo_frame_entry *entry = &photo_state()->manifest.frames[next_frame];
     if (strcmp(shown_id, entry->id) && allocate_buffers())
       submit(FRAME, displayed == 0 ? 1 : 0, entry);
     else if (manual_target_pending && !strcmp(shown_id, entry->id)) {
@@ -903,28 +982,29 @@ static void tick(lv_timer_t *) {
       manual_target_id[0] = 0;
     }
   }
-  if (current_manifest.scene_context_version == 3 && eligible && manifest_ready && !network_update_pending) {
+  if (photo_state()->manifest.scene_context_version == 3 && eligible && manifest_ready && !network_update_pending) {
     bool manual_pending_ready = manual_target_pending && pending.ready && !strcmp(pending.id, manual_target_id);
     if (pending.ready && pending.generation == epoch.load() && frame_in_manifest(pending.id) && (!overlay || manual_pending_ready || (!slideshow_paused && t - last_slide >= interval_seconds))) {
       publish(pending.buffer, pending.id); discard_pending();
     }
     int lead = interval_seconds / 2 < 15 ? interval_seconds / 2 : 15;
-    if (!pending.ready && !busy.load() && t >= retry_after && current_manifest.count > 0 &&
-        (manual_target_pending || retry_requested || !overlay || (!slideshow_paused && ((!shown_in_manifest() || current_manifest.count > 1) && t - last_slide >= interval_seconds - lead)))) {
+    if (!pending.ready && !busy.load() && t >= retry_after && photo_state()->manifest.count > 0 &&
+        (manual_target_pending || retry_requested || !overlay || (!slideshow_paused && ((!shown_in_manifest() || photo_state()->manifest.count > 1) && t - last_slide >= interval_seconds - lead)))) {
       int next = 0;
       if (manual_target_pending) next = manual_target;
-      else for (int i = 0; i < current_manifest.count; ++i) if (!strcmp(shown_id, current_manifest.frames[i].id)) { next = (i + 1) % current_manifest.count; break; }
-      if (allocate_buffers()) submit(FRAME, displayed == 0 ? 1 : 0, &current_manifest.frames[next]);
+      else for (int i = 0; i < photo_state()->manifest.count; ++i) if (!strcmp(shown_id, photo_state()->manifest.frames[i].id)) { next = (i + 1) % photo_state()->manifest.count; break; }
+      if (allocate_buffers()) submit(FRAME, displayed == 0 ? 1 : 0, &photo_state()->manifest.frames[next]);
     }
   }
-  if (current_manifest.scene_context_version == 3) schedule_info();
+  if (photo_state()->manifest.scene_context_version == 3) schedule_info();
 
 }
 } // namespace
 void photo_frame_ui_init() {
-  mutex = xSemaphoreCreateMutex();
+  ensure_photo_storage();
+  if (photo_timer) return;
   last_touch = now();
-  lv_timer_create(tick, 1000, nullptr);
+  photo_timer = lv_timer_create(tick, 1000, nullptr);
 }
 void photo_frame_confirm_timezone(const char *timezone, const char *posix_timezone) {
   if (!timezone || !posix_timezone || strlen(timezone) >= sizeof(confirmed_timezone) || strlen(posix_timezone) >= sizeof(confirmed_posix_timezone) || !lvgl_port_lock(-1)) return;
@@ -932,25 +1012,27 @@ void photo_frame_confirm_timezone(const char *timezone, const char *posix_timezo
   lvgl_port_unlock();
 }
 void photo_frame_network_init(const char *url, const char *key) {
-  if (!mutex)
-    return;
-  strncpy(bridge_url, url, sizeof(bridge_url) - 1);
-  strncpy(bridge_key, key, sizeof(bridge_key) - 1);
-  TaskHandle_t handle = nullptr;
-  if (xTaskCreatePinnedToCore(worker_task, "photo", 12 * 1024, nullptr, 0,
-                              &handle, 0) == pdPASS)
-    worker.store(handle, std::memory_order_release);
+  if (!url || !key || strlen(url) >= sizeof(bridge_url) || strlen(key) >= sizeof(bridge_key)) return;
+  mutex.store(photo_control_mutex());
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  if (!photo_network_ready.load()) {
+    strcpy(bridge_url, url); strcpy(bridge_key, key);
+    photo_network_ready.store(true, std::memory_order_release);
+  } else {
+    epoch.fetch_add(1);
+    strcpy(pending_bridge_url, url); strcpy(pending_bridge_key, key);
+    network_update_pending.store(true);
+  }
+  xSemaphoreGive(mutex);
+  ensure_photo_worker();
 }
 void photo_frame_update_network(const char *url, const char *key) {
-  if (!mutex || !url || !key || strlen(url) >= sizeof(bridge_url) ||
-      strlen(key) >= sizeof(bridge_key)) return;
+  if (!url || !key || strlen(url) >= sizeof(bridge_url) || strlen(key) >= sizeof(bridge_key)) return;
+  mutex.store(photo_control_mutex());
   xSemaphoreTake(mutex, portMAX_DELAY);
   epoch.fetch_add(1);
-  strncpy(pending_bridge_url, url, sizeof(pending_bridge_url) - 1);
-  pending_bridge_url[sizeof(pending_bridge_url) - 1] = 0;
-  strncpy(pending_bridge_key, key, sizeof(pending_bridge_key) - 1);
-  pending_bridge_key[sizeof(pending_bridge_key) - 1] = 0;
-  network_update_pending = true;
+  strcpy(pending_bridge_url, url); strcpy(pending_bridge_key, key);
+  network_update_pending.store(true);
   xSemaphoreGive(mutex);
 }
 void photo_frame_apply_web_preferences(bool enabled, int idle, int interval) {
@@ -1046,10 +1128,13 @@ void photo_frame_reader_closed() {
   epoch.fetch_add(1);
 }
 bool photo_frame_pause_for_ota() {
-  if (!mutex)
-    return true;
   paused.store(true);
+  mutex.store(photo_control_mutex());
+  // Serialize with the submit/worker-create admission checks before observing busy.
+  xSemaphoreTake(mutex, portMAX_DELAY);
   epoch.fetch_add(1);
+  xSemaphoreGive(mutex);
+  if (!photo_state()) return true;
   int64_t deadline = esp_timer_get_time() + 3000000;
   while (busy.load() && esp_timer_get_time() < deadline)
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -1059,8 +1144,10 @@ bool photo_frame_pause_for_ota() {
   }
   if (lvgl_port_lock(3000)) {
     xSemaphoreTake(mutex, portMAX_DELAY);
-    if (job.complete && job.staging) free(job.staging);
-    job.complete = false;
+    if (photo_state()->job.complete && photo_state()->job.staging) {
+      heap_caps_free(photo_state()->job.staging); photo_state()->job.staging = nullptr;
+    }
+    photo_state()->job.complete = false;
     xSemaphoreGive(mutex);
     free_buffers();
     manifest_ready = false;

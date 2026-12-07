@@ -1,3 +1,4 @@
+#include "heap_diagnostics.h"
 #include "voice_push_client.h"
 #include "ota.h"
 #include "config.h"
@@ -69,15 +70,18 @@ static char *http_get_body(const char *url, int *out_status)
     config.crt_bundle_attach = esp_crt_bundle_attach;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) { free(buf.data); return NULL; }
     esp_http_client_set_header(client, "X-API-Key", s_key);
     if (web_identity_set_http_header(client) != ESP_OK) {
         esp_http_client_cleanup(client);
         free(buf.data);
         return NULL;
     }
+    HeapDiagnosticPhase http_phase(MemoryPhase::PrimaryHttp);
     esp_err_t err = esp_http_client_perform(client);
     *out_status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    http_phase.finish();
 
     if (err != ESP_OK || *out_status != 200) {
         free(buf.data);

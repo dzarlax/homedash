@@ -171,7 +171,7 @@ struct bridge_data_t {
 };
 
 void bridge_init(const char *url, const char *api_key);
-void bridge_fetch_and_update(void);
+bool bridge_fetch_and_update(void);
 void bridge_toggle_light(const char *entity_id);
 void bridge_climate_action(const char *entity_id, const char *action, float temperature, const char *hvac_mode);
 void bridge_fetch_calendar(int year, int month, int day);

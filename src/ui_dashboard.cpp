@@ -19,6 +19,8 @@
 #include <cmath>
 #include <cctype>
 #include <cstring>
+#include <new>
+#include <type_traits>
 
 // Declared in main.cpp
 extern void request_calendar_date(int year, int month, int day);
@@ -74,6 +76,7 @@ static lv_obj_t *lbl_air_detail = NULL;
 
 // Tileview
 static lv_obj_t *tileview = NULL;
+static bool photo_hid_tileview = false;
 static constexpr int PAGE_COUNT = 4;
 static constexpr int SETTINGS_PAGE = 3;
 static lv_obj_t *nav_tiles[PAGE_COUNT] = {};
@@ -133,6 +136,7 @@ static lv_obj_t *summary_date=nullptr,*summary_task_count=nullptr;
 static lv_obj_t *summary_task_due[BRIDGE_MAX_TASKS]={};
 static lv_obj_t *summary_task_rows[BRIDGE_MAX_TASKS]={},*summary_news_rows[BRIDGE_MAX_NEWS]={};
 static void layout_summary();
+static void show_dashboard_storage_unavailable();
 static lv_obj_t *page3_root = NULL;
 static web_preferences_t ui_preferences = {};
 static bool ui_has_preferences = false;
@@ -142,10 +146,39 @@ static int64_t wake_override_until = 0;
 static int64_t ui_last_touch = 0;
 static bool wake_swallow_until_release = false;
 
-// bridge_data_t includes bounded Evening News summaries and is larger than the
-// LVGL task stack. All LVGL timers run serially, so one static snapshot keeps
-// the copy out of that stack without concurrent access.
-static bridge_data_t ui_bridge_snapshot = {};
+#define MAX_TASK_LINES 8
+#define MAX_NEWS_LINES 5
+// Keep the bridge snapshot and the row data used by the reader in one bounded
+// PSRAM allocation. The row cache is independent of subsequent bridge copies.
+using NewsSummary = char[1536];
+struct DashboardStorage {
+    bridge_data_t bridge_snapshot;
+    char task_titles[MAX_TASK_LINES][160];
+    char task_due[MAX_TASK_LINES][12];
+    char news_titles[MAX_NEWS_LINES][256];
+    NewsSummary news_summaries[MAX_NEWS_LINES];
+};
+static_assert(std::is_trivially_destructible<DashboardStorage>::value,
+              "DashboardStorage must remain safe for process lifetime");
+static DashboardStorage *dashboard_storage = nullptr;
+static int64_t dashboard_storage_retry_after_us = 0;
+static constexpr int64_t DASHBOARD_STORAGE_RETRY_US = 30LL * 1000000;
+static bool ensure_dashboard_storage()
+{
+    if (dashboard_storage) return true;
+    const int64_t now = esp_timer_get_time();
+    if (now < dashboard_storage_retry_after_us) return false;
+    dashboard_storage_retry_after_us = now + DASHBOARD_STORAGE_RETRY_US;
+    void *memory = heap_caps_malloc(sizeof(DashboardStorage), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!memory) return false;
+    dashboard_storage = new (memory) DashboardStorage{};
+    return true;
+}
+#define ui_bridge_snapshot dashboard_storage->bridge_snapshot
+#define task_titles dashboard_storage->task_titles
+#define task_due dashboard_storage->task_due
+#define news_titles dashboard_storage->news_titles
+#define news_summaries dashboard_storage->news_summaries
 static bridge_cal_data_t ui_calendar_snapshot = {};
 static char ui_recovery_ssid[64] = {};
 static char ui_recovery_password[64] = {};
@@ -169,20 +202,38 @@ struct metric_card_t {
 static metric_card_t metric_cards[NUM_METRIC_CARDS] = {};
 
 // Tasks
-#define MAX_TASK_LINES 8
 static lv_obj_t *lbl_task_lines[MAX_TASK_LINES] = {};
 static lv_obj_t *lbl_no_tasks = NULL;
-static char task_titles[MAX_TASK_LINES][160] = {};
-static char task_due[MAX_TASK_LINES][12] = {};
 
 // News
-#define MAX_NEWS_LINES 5
 static lv_obj_t *lbl_news_lines[MAX_NEWS_LINES] = {};
 static lv_obj_t *lbl_news_age[MAX_NEWS_LINES] = {};
 static lv_obj_t *lbl_no_news = NULL;
-static char news_titles[MAX_NEWS_LINES][256] = {};
-static char news_summaries[MAX_NEWS_LINES][1536] = {};
-static char news_categories[MAX_NEWS_LINES][24] = {};
+
+static void show_dashboard_storage_unavailable()
+{
+    const char *unavailable = ui_text("Не удалось загрузить данные");
+    if (lbl_no_tasks) {
+        lv_label_set_text(lbl_no_tasks, unavailable);
+        lv_obj_clear_flag(lbl_no_tasks, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (lbl_no_news) {
+        lv_label_set_text(lbl_no_news, unavailable);
+        lv_obj_clear_flag(lbl_no_news, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (summary_tasks_status) lv_label_set_text(summary_tasks_status, unavailable);
+    if (summary_news_status) lv_label_set_text(summary_news_status, unavailable);
+    for (int i = 0; i < MAX_TASK_LINES; ++i) {
+        if (summary_task_rows[i]) lv_obj_add_flag(summary_task_rows[i], LV_OBJ_FLAG_HIDDEN);
+        if (lbl_task_lines[i]) lv_obj_add_flag(lbl_task_lines[i], LV_OBJ_FLAG_HIDDEN);
+        if (summary_task_due[i]) lv_obj_add_flag(summary_task_due[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    for (int i = 0; i < MAX_NEWS_LINES; ++i) {
+        if (summary_news_rows[i]) lv_obj_add_flag(summary_news_rows[i], LV_OBJ_FLAG_HIDDEN);
+        if (lbl_news_lines[i]) lv_obj_add_flag(lbl_news_lines[i], LV_OBJ_FLAG_HIDDEN);
+        if (lbl_news_age[i]) lv_obj_add_flag(lbl_news_age[i], LV_OBJ_FLAG_HIDDEN);
+    }
+}
 
 // Shared light, warm palette.  Status colours are reserved for real status.
 #define COLOR_CARD      lv_color_hex(0xFFFFFF)
@@ -496,6 +547,8 @@ static void check_calendar_auto_return(void)
 static void timer_time_cb(lv_timer_t *timer)
 {
     (void)timer;
+    ensure_dashboard_storage();
+    if (!dashboard_storage) show_dashboard_storage_unavailable();
     check_calendar_auto_return();
     ui_dashboard_update_time();
 }
@@ -503,7 +556,8 @@ static void timer_time_cb(lv_timer_t *timer)
 static void timer_weather_cb(lv_timer_t *timer)
 {
     (void)timer;
-    if (bridge_copy_data(&ui_bridge_snapshot)) ui_dashboard_update_weather(&ui_bridge_snapshot.weather);
+    if (ensure_dashboard_storage() && bridge_copy_data(&ui_bridge_snapshot)) ui_dashboard_update_weather(&ui_bridge_snapshot.weather);
+    else show_dashboard_storage_unavailable();
 }
 
 static void timer_ha_cal_cb(lv_timer_t *timer)
@@ -516,21 +570,23 @@ static void timer_ha_cal_cb(lv_timer_t *timer)
 static void timer_transport_cb(lv_timer_t *timer)
 {
     (void)timer;
-    if (bridge_copy_data(&ui_bridge_snapshot)) ui_dashboard_update_transport(&ui_bridge_snapshot.transport);
+    if (ensure_dashboard_storage() && bridge_copy_data(&ui_bridge_snapshot)) ui_dashboard_update_transport(&ui_bridge_snapshot.transport);
+    else show_dashboard_storage_unavailable();
 }
 
 void ui_dashboard_refresh_ha(void)
 {
-    if (bridge_copy_data(&ui_bridge_snapshot)) ui_dashboard_update_ha(&ui_bridge_snapshot);
+    if (ensure_dashboard_storage() && bridge_copy_data(&ui_bridge_snapshot)) ui_dashboard_update_ha(&ui_bridge_snapshot);
+    else show_dashboard_storage_unavailable();
 }
 
 static void timer_bridge_cb(lv_timer_t *timer)
 {
     (void)timer;
-    if (bridge_copy_data(&ui_bridge_snapshot)) {
+    if (ensure_dashboard_storage() && bridge_copy_data(&ui_bridge_snapshot)) {
         ui_dashboard_update_bridge(&ui_bridge_snapshot);
         ui_dashboard_update_ha(&ui_bridge_snapshot);
-    }
+    } else show_dashboard_storage_unavailable();
 }
 
 static bool is_today(int y, int m, int d)
@@ -873,11 +929,15 @@ static void open_reader(const char *section_key, const char *title, const char *
 
 static void content_click_cb(lv_event_t *e)
 {
+    if (!ensure_dashboard_storage()) {
+        show_dashboard_storage_unavailable();
+        return;
+    }
     int id = (int)(intptr_t)lv_event_get_user_data(e);
     if (id >= 100) {
         int index = id - 100;
         if (index < MAX_NEWS_LINES) {
-            const char *summary = news_summaries[index][0] ? news_summaries[index] : nullptr;
+            const char *summary = dashboard_storage && news_summaries[index][0] ? news_summaries[index] : nullptr;
             open_reader("Новости", news_titles[index], summary, nullptr, nullptr,
                         summary ? nullptr : "Суммаризация недоступна.");
         }
@@ -1084,6 +1144,7 @@ static void create_day_planner(lv_obj_t *page)
 
 void ui_dashboard_create(void)
 {
+    ensure_dashboard_storage();
     ui_last_touch = esp_timer_get_time() / 1000000;
     lv_obj_t *scr = lv_scr_act();
     lv_obj_set_style_bg_color(scr, COLOR_BG, 0);
@@ -1384,6 +1445,7 @@ void ui_dashboard_create(void)
     lv_timer_create(timer_bridge_cb, 5000, NULL);
 
     // Initial update
+    if (!dashboard_storage) show_dashboard_storage_unavailable();
     ui_dashboard_update_time();
 }
 
@@ -1434,7 +1496,8 @@ static void update_receipt_label(lv_obj_t *label, bool valid, bool failed, int64
 void ui_dashboard_update_weather(const bridge_weather_t *data)
 {
     if (!data) return;
-    if (data != &ui_bridge_snapshot.weather) ui_bridge_snapshot.weather = *data;
+    ensure_dashboard_storage();
+    if (dashboard_storage && data != &ui_bridge_snapshot.weather) ui_bridge_snapshot.weather = *data;
     if (lbl_day_city) lv_label_set_text(lbl_day_city, ui_has_preferences ? ui_preferences.city : WEATHER_CITY);
     update_receipt_label(lbl_weather_freshness, data->valid, data->last_attempt_failed, data->received_ms);
     if (!data->valid) {
@@ -1749,7 +1812,8 @@ static void append_transport_stop(lv_obj_t *spangroup, const char *label, const 
 void ui_dashboard_update_transport(const bridge_transport_t *data)
 {
     if (!data) return;
-    if (data != &ui_bridge_snapshot.transport) ui_bridge_snapshot.transport = *data;
+    ensure_dashboard_storage();
+    if (dashboard_storage && data != &ui_bridge_snapshot.transport) ui_bridge_snapshot.transport = *data;
     update_receipt_label(lbl_transport_freshness, data->valid, data->last_attempt_failed, data->received_ms);
     if (!data->valid) {
         bridge_transport_stop_t empty = {};
@@ -1893,6 +1957,7 @@ static lv_obj_t *summary_body(lv_obj_t *parent) {
 }
 static void summary_health_click(lv_event_t *)
 {
+    if (!ensure_dashboard_storage()) return;
     char text[640] = {};
     size_t used = 0;
     for (int i = 0; i < NUM_METRIC_CARDS; ++i) {
@@ -2109,7 +2174,8 @@ static void format_trend(char *buf, int bufsize, int cur, int prev)
 void ui_dashboard_update_bridge(const bridge_data_t *data)
 {
     if (!data) return;
-    if (data != &ui_bridge_snapshot) ui_bridge_snapshot = *data;
+    ensure_dashboard_storage();
+    if (dashboard_storage && data != &ui_bridge_snapshot) ui_bridge_snapshot = *data;
 
     summary_status(summary_health_status,data->health_state,data->health.valid);
     summary_status(summary_tasks_status,data->tasks_state,data->tasks_valid);
@@ -2145,7 +2211,7 @@ void ui_dashboard_update_bridge(const bridge_data_t *data)
     if (metric_cards[3].lbl_trend) lv_label_set_text(metric_cards[3].lbl_trend, ui_text("уд/мин"));
 
     // Tasks
-    if (summary_visible(data->tasks_state,data->tasks_valid)) {
+    if (dashboard_storage && summary_visible(data->tasks_state,data->tasks_valid)) {
         int n = data->task_count;
         if (n > MAX_TASK_LINES) n = MAX_TASK_LINES;
         if (n == 0) {
@@ -2186,7 +2252,7 @@ void ui_dashboard_update_bridge(const bridge_data_t *data)
     }
 
     // News — with dots and age
-    if (summary_visible(data->news_state,data->news_valid)) {
+    if (dashboard_storage && summary_visible(data->news_state,data->news_valid)) {
         int n = data->news_count;
         if (n > MAX_NEWS_LINES) n = MAX_NEWS_LINES;
         if (n == 0) {
@@ -2211,30 +2277,33 @@ void ui_dashboard_update_bridge(const bridge_data_t *data)
                 }
                 strncpy(news_titles[i], data->news[i].title, sizeof(news_titles[i]) - 1);
                 news_titles[i][sizeof(news_titles[i]) - 1] = '\0';
-                strncpy(news_summaries[i], data->news[i].summary, sizeof(news_summaries[i]) - 1);
-                news_summaries[i][sizeof(news_summaries[i]) - 1] = '\0';
-                strncpy(news_categories[i], data->news[i].category, sizeof(news_categories[i]) - 1);
-                news_categories[i][sizeof(news_categories[i]) - 1] = '\0';
+                if (news_summaries) {
+                    strncpy(news_summaries[i], data->news[i].summary, sizeof(news_summaries[i]) - 1);
+                    news_summaries[i][sizeof(news_summaries[i]) - 1] = '\0';
+                }
             } else {
                 if (lbl_news_lines[i]) lv_obj_add_flag(lbl_news_lines[i], LV_OBJ_FLAG_HIDDEN);
                 if (lbl_news_age[i]) lv_obj_add_flag(lbl_news_age[i], LV_OBJ_FLAG_HIDDEN);
                 news_titles[i][0] = '\0';
-                news_summaries[i][0] = '\0';
-                news_categories[i][0] = '\0';
+                if (news_summaries) news_summaries[i][0] = '\0';
             }
         }
     }
-    for(int i=0;i<MAX_TASK_LINES;i++){if(summary_visible(data->tasks_state,data->tasks_valid)&&i<data->task_count)lv_obj_clear_flag(summary_task_rows[i],LV_OBJ_FLAG_HIDDEN);else lv_obj_add_flag(summary_task_rows[i],LV_OBJ_FLAG_HIDDEN);}
-    for(int i=0;i<MAX_NEWS_LINES;i++){if(summary_visible(data->news_state,data->news_valid)&&i<data->news_count)lv_obj_clear_flag(summary_news_rows[i],LV_OBJ_FLAG_HIDDEN);else lv_obj_add_flag(summary_news_rows[i],LV_OBJ_FLAG_HIDDEN);}
-    if(lbl_no_tasks)lv_label_set_text(lbl_no_tasks,summary_empty_text(data->tasks_state,data->tasks_valid,"Нет задач"));
-    if(lbl_no_news)lv_label_set_text(lbl_no_news,summary_empty_text(data->news_state,data->news_valid,"Нет новостей"));
-    if(!summary_visible(data->tasks_state,data->tasks_valid)) {
-     lv_obj_clear_flag(lbl_no_tasks,LV_OBJ_FLAG_HIDDEN);
-     for(int i=0;i<MAX_TASK_LINES;i++){lv_obj_add_flag(lbl_task_lines[i],LV_OBJ_FLAG_HIDDEN);lv_obj_add_flag(summary_task_due[i],LV_OBJ_FLAG_HIDDEN);task_titles[i][0]=0;}
-    }
-    if(!summary_visible(data->news_state,data->news_valid)) {
-     lv_obj_clear_flag(lbl_no_news,LV_OBJ_FLAG_HIDDEN);
-     for(int i=0;i<MAX_NEWS_LINES;i++){lv_obj_add_flag(lbl_news_lines[i],LV_OBJ_FLAG_HIDDEN);lv_obj_add_flag(lbl_news_age[i],LV_OBJ_FLAG_HIDDEN);news_titles[i][0]=0;}
+    if (dashboard_storage) {
+      for(int i=0;i<MAX_TASK_LINES;i++){if(summary_visible(data->tasks_state,data->tasks_valid)&&i<data->task_count)lv_obj_clear_flag(summary_task_rows[i],LV_OBJ_FLAG_HIDDEN);else lv_obj_add_flag(summary_task_rows[i],LV_OBJ_FLAG_HIDDEN);}
+      for(int i=0;i<MAX_NEWS_LINES;i++){if(summary_visible(data->news_state,data->news_valid)&&i<data->news_count)lv_obj_clear_flag(summary_news_rows[i],LV_OBJ_FLAG_HIDDEN);else lv_obj_add_flag(summary_news_rows[i],LV_OBJ_FLAG_HIDDEN);}
+      if(lbl_no_tasks)lv_label_set_text(lbl_no_tasks,summary_empty_text(data->tasks_state,data->tasks_valid,"Нет задач"));
+      if(lbl_no_news)lv_label_set_text(lbl_no_news,summary_empty_text(data->news_state,data->news_valid,"Нет новостей"));
+      if(!summary_visible(data->tasks_state,data->tasks_valid)) {
+       lv_obj_clear_flag(lbl_no_tasks,LV_OBJ_FLAG_HIDDEN);
+       for(int i=0;i<MAX_TASK_LINES;i++){lv_obj_add_flag(lbl_task_lines[i],LV_OBJ_FLAG_HIDDEN);lv_obj_add_flag(summary_task_due[i],LV_OBJ_FLAG_HIDDEN);task_titles[i][0]=0;}
+      }
+      if(!summary_visible(data->news_state,data->news_valid)) {
+       lv_obj_clear_flag(lbl_no_news,LV_OBJ_FLAG_HIDDEN);
+       for(int i=0;i<MAX_NEWS_LINES;i++){lv_obj_add_flag(lbl_news_lines[i],LV_OBJ_FLAG_HIDDEN);lv_obj_add_flag(lbl_news_age[i],LV_OBJ_FLAG_HIDDEN);news_titles[i][0]=0;}
+      }
+    } else {
+      show_dashboard_storage_unavailable();
     }
 
 }
@@ -3073,7 +3142,8 @@ static const char *air_sensor_location(const bridge_sensor_t *sensor)
 void ui_dashboard_update_ha(const bridge_data_t *data)
 {
     if (!data) return;
-    if (data != &ui_bridge_snapshot) ui_bridge_snapshot = *data;
+    ensure_dashboard_storage();
+    if (dashboard_storage && data != &ui_bridge_snapshot) ui_bridge_snapshot = *data;
 
     if (lbl_air_primary && lbl_air_detail) {
         const bridge_sensor_t *living_room_co2 = NULL;
@@ -3424,11 +3494,13 @@ void ui_dashboard_apply_preferences(const web_preferences_t *prefs)
         update_schedule_title(sel_year, sel_month, sel_day);
         update_day_context(sel_year, sel_month, sel_day, last_cal_event_count);
     }
-    ui_dashboard_update_bridge(&ui_bridge_snapshot);
-    ui_dashboard_update_transport(&ui_bridge_snapshot.transport);
-    ui_dashboard_update_weather(&ui_bridge_snapshot.weather);
+    if (ensure_dashboard_storage()) {
+        ui_dashboard_update_bridge(&ui_bridge_snapshot);
+        ui_dashboard_update_transport(&ui_bridge_snapshot.transport);
+        ui_dashboard_update_weather(&ui_bridge_snapshot.weather);
+    } else show_dashboard_storage_unavailable();
     if (ui_calendar_snapshot.valid) ui_dashboard_update_ha_calendar(&ui_calendar_snapshot);
-    ui_dashboard_update_ha(&ui_bridge_snapshot);
+    if (dashboard_storage) ui_dashboard_update_ha(&ui_bridge_snapshot);
     ui_dashboard_update_time();
     refresh_reader_locale();
 }
@@ -3463,11 +3535,13 @@ void ui_dashboard_reset_preferences(void)
     set_calendar_day_names();
     refresh_week_strip();
     set_screen_off(false);
-    ui_dashboard_update_bridge(&ui_bridge_snapshot);
-    ui_dashboard_update_transport(&ui_bridge_snapshot.transport);
-    ui_dashboard_update_weather(&ui_bridge_snapshot.weather);
+    if (ensure_dashboard_storage()) {
+        ui_dashboard_update_bridge(&ui_bridge_snapshot);
+        ui_dashboard_update_transport(&ui_bridge_snapshot.transport);
+        ui_dashboard_update_weather(&ui_bridge_snapshot.weather);
+    } else show_dashboard_storage_unavailable();
     if (ui_calendar_snapshot.valid) ui_dashboard_update_ha_calendar(&ui_calendar_snapshot);
-    ui_dashboard_update_ha(&ui_bridge_snapshot);
+    if (dashboard_storage) ui_dashboard_update_ha(&ui_bridge_snapshot);
     ui_dashboard_update_time();
     refresh_reader_locale();
 }
@@ -3562,6 +3636,19 @@ bool ui_dashboard_filter_wake_touch(bool pressed, lv_indev_data_t *data)
 
 bool ui_dashboard_timezone_matches(const char *timezone, const char *posix_timezone) {
     return timezone && posix_timezone && ui_has_preferences && !strcmp(timezone, ui_preferences.timezone) && !strcmp(posix_timezone, ui_preferences.posix_timezone);
+}
+
+void ui_dashboard_set_photo_active(bool active) {
+    if (!tileview) return;
+    if (active) {
+        if (!lv_obj_has_flag(tileview, LV_OBJ_FLAG_HIDDEN)) {
+            photo_hid_tileview = true;
+            lv_obj_add_flag(tileview, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else if (photo_hid_tileview) {
+        photo_hid_tileview = false;
+        lv_obj_clear_flag(tileview, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 void ui_dashboard_photo_exit(void) {

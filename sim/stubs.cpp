@@ -1,6 +1,7 @@
 // Desktop simulator stubs for ESP-IDF, hardware, and network-owned requests.
 
 #include <stdint.h>
+#include "esp_heap_caps.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -308,7 +309,7 @@ void request_voice_pair_cancel(void) {}
 void request_stop_recovery_ap(void) {}
 
 void bridge_init(const char *, const char *) {}
-void bridge_fetch_and_update(void) {}
+bool bridge_fetch_and_update(void) { return true; }
 void bridge_fetch_calendar(int year, int month, int day) { set_calendar_for_date(year, month, day); }
 void bridge_toggle_light(const char *entity_id) { request_light_toggle(entity_id); }
 void bridge_climate_action(const char *entity_id, const char *action, float temperature, const char *mode) { request_climate_action(entity_id, action, temperature, mode); }
@@ -356,12 +357,26 @@ uint32_t esp_get_free_internal_heap_size(void) { return 78u * 1024u; }
 #ifdef PHOTO_FRAME_TEST
 int photo_test_alloc_fail_after = -1;
 #endif
-void *heap_caps_malloc(size_t size, uint32_t) {
+size_t sim_heap_fail_size = 0;
+size_t sim_heap_tracked_size = 0;
+unsigned sim_heap_tracked_allocations = 0;
+void *heap_caps_malloc(size_t size, uint32_t caps) {
+  if (size == sim_heap_tracked_size) {
+    if (caps != (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) abort();
+    ++sim_heap_tracked_allocations;
+  }
+  if (sim_heap_fail_size && size == sim_heap_fail_size) return nullptr;
 #ifdef PHOTO_FRAME_TEST
   if (photo_test_alloc_fail_after == 0) return nullptr;
   if (photo_test_alloc_fail_after > 0) --photo_test_alloc_fail_after;
 #endif
   return malloc(size);
+}
+void *sim_heap_watched_pointer = nullptr;
+unsigned sim_heap_watched_frees = 0;
+void heap_caps_free(void *ptr) {
+  if (ptr && ptr == sim_heap_watched_pointer) ++sim_heap_watched_frees;
+  free(ptr);
 }
 #ifndef PHOTO_FRAME_TEST
 int64_t esp_timer_get_time(void)

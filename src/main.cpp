@@ -1,3 +1,4 @@
+#include "heap_diagnostics.h"
 #include "brightness_runtime.h"
 #include <stdio.h>
 #include <time.h>
@@ -279,7 +280,10 @@ static void halt_if_settings_fail_closed(void)
 struct VoiceNetworkGuard {
     bool enabled;
     VoiceNetworkGuard(const web_network_update_t &u, const device_config_t &c) : enabled(voice_pair_policy::network_changed(u, c)) {
-        if (enabled) voice_push_priority(VOICE_PRIORITY_NETWORK_UPDATE,true);
+        if (enabled) {
+            voice_push_primary_dashboard_result(false);
+            voice_push_priority(VOICE_PRIORITY_NETWORK_UPDATE,true);
+        }
     }
     ~VoiceNetworkGuard() { if (enabled) voice_push_priority(VOICE_PRIORITY_NETWORK_UPDATE,false); }
 };
@@ -356,6 +360,7 @@ static void finalize_network_handoff(const device_config_t *candidate, bool wifi
                                      bool clear_journal = true)
 {
     if (!candidate) return;
+    voice_push_primary_dashboard_result(false);
     if (wifi_trial) wifi_confirm_trial();
     s_runtime_config = *candidate;
     bridge_init(candidate->bridge_url, candidate->bridge_key);
@@ -633,7 +638,6 @@ static void network_task(void *param)
     bool app_validated = false;
     for (;;) {
         halt_if_settings_fail_closed();
-        voice_push_poll_start();
         voice_pair::EntropyReady pair_ready{wifi_is_connected(),wifi_pairing_time_is_valid()};
         if(!s_clear_boot_checked && pair_ready.wifi_connected && pair_ready.time_valid) {
             auto *boot=new(std::nothrow) voice_pair_store::State{};
@@ -690,8 +694,11 @@ static void network_task(void *param)
         // Bootstrap identity and preferences before requesting profile-scoped data.
         if (sync_elapsed >= 10000 && wifi_is_connected()) {
             web_sync_response_t sync_response = {};
-            if (web_sync_poll(cfg.bridge_url, cfg.bridge_key, FW_VERSION,
-                              s_boot_id, &sync_response)) {
+            bool sync_ok = web_sync_poll(cfg.bridge_url, cfg.bridge_key, FW_VERSION,
+                                         s_boot_id, &sync_response);
+            if (!sync_ok) voice_push_primary_sync_result(false);
+            if (sync_ok) {
+                const bool network_changed_by_sync = voice_pair_policy::network_changed(sync_response.network, cfg);
                 if(sync_response.has_voice_clear&&!s_has_pending_clear&&voice_pair_runtime::verify_clear_command(sync_response.voice_clear,pair_ready)) {
                     s_pending_clear=sync_response.voice_clear;s_has_pending_clear=true;s_pair_signals.cancel();s_pair_session.cancel();pair_hide();voice_push_request_stop();
                 }
@@ -750,13 +757,16 @@ static void network_task(void *param)
                     if (web_settings_store_load(&live)) { wifi_set_timezone(live.posix_timezone); photo_frame_confirm_timezone(live.timezone, live.posix_timezone); }
                 }
                 }
+                // Verified clear and network changes take priority over reconnect.
+                voice_push_primary_sync_result(!network_changed_by_sync);
             }
             sync_elapsed = 0;
         }
 
         // Bridge polling
         if (bridge_elapsed >= BRIDGE_UPDATE_INTERVAL_MS) {
-            bridge_fetch_and_update();
+            // A cached OK string cannot establish the outcome of this request.
+            voice_push_primary_dashboard_result(bridge_fetch_and_update());
             bridge_elapsed = 0;
 
             // Mark app as valid after first successful bridge fetch (rollback protection)
@@ -784,6 +794,10 @@ static void network_task(void *param)
             ota_managed_poll();
             ota_elapsed = 0;
         }
+
+        // Give initial sync, dashboard, calendar and scheduled OTA first use of TLS.
+        voice_push_poll_start();
+        log_stack_snapshot("network_cycle");
 
         TickType_t started = xTaskGetTickCount();
         if (xQueueReceive(s_request_queue, &req, pdMS_TO_TICKS(s_action_executor.wait_ms((s_pair_start_waiting||s_has_pending_clear||s_pair_code_visible.load())?1000:TICK_MS))) == pdTRUE) {

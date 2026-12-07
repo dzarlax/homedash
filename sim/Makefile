@@ -155,6 +155,7 @@ $(BUILD)/photo_frame_test: $(BUILD)/photo_frame_test.o $(LVGL_OBJS) $(BUILD)/stu
 
 test-photo-frame: $(BUILD)/photo_frame_test
 	./$(BUILD)/photo_frame_test
+	@for scenario in payload handoff clear ota task-pause worker-transfer; do PHOTO_STATE_OOM=$$scenario ./$(BUILD)/photo_frame_test || exit $$?; done
 
 .PHONY: test-photo-frame
 
@@ -275,6 +276,7 @@ $(BUILD)/summary_test: $(BUILD)/summary_test.o $(LVGL_OBJS) $(BUILD)/stubs.o $(B
 .PHONY: test-summary
 test-summary: $(BUILD)/summary_test
 	./$(BUILD)/summary_test
+	SUMMARY_OOM=1 ./$(BUILD)/summary_test
 
 $(BUILD)/ui_voice.o: $(SRC_DIR)/ui_voice.cpp $(SRC_DIR)/ui_voice.h
 	@mkdir -p $(BUILD)
@@ -414,3 +416,18 @@ $(BUILD)/voice_startup_test: $(BUILD)/voice_startup_test.o $(BUILD)/voice_push_c
 test-voice-startup: $(BUILD)/voice_startup_test
 	@for mode in 0 1 2 3 4 5; do ./$(BUILD)/voice_startup_test $$mode || exit $$?; done
 .PHONY: test-voice-startup
+
+.PHONY: test-voice-memory
+test-voice-memory:
+	sh voice_memory_test/run.sh
+
+# Instrument the included real photo worker and UI paths; LVGL objects are reused.
+$(BUILD)/photo_frame_asan.o: photo_frame_test.cpp $(SRC_DIR)/photo_frame.cpp $(SRC_DIR)/ui_dashboard.cpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -DPHOTO_FRAME_TEST -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
+
+$(BUILD)/photo_frame_asan: $(BUILD)/photo_frame_asan.o $(LVGL_OBJS) $(BUILD)/stubs_photo_test.o $(BUILD)/web_settings.o $(BUILD)/ui_strings.o $(BUILD)/weather_icons.o $(FONT_OBJS) $(CJSON_OBJ) $(BUILD)/ui_voice_pair.o
+	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined $^ -o $@ -lm -lpthread
+
+.PHONY: test-photo-ownership-asan
+test-photo-ownership-asan: $(BUILD)/photo_frame_asan
+	PHOTO_STATE_OOM=worker-transfer ./$(BUILD)/photo_frame_asan

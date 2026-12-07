@@ -1,3 +1,4 @@
+#include "heap_diagnostics.h"
 #include "brightness_runtime.h"
 #include "config.h"
 #include "wifi_manager.h"
@@ -232,6 +233,7 @@ static bool post_payload(const char *url, const char *key, const char *payload,
     // Keep the last known result while an ordinary heartbeat is in flight.
     char previous[96];
     if (!web_sync_copy_diagnostic(previous, sizeof(previous))) set_diagnostic("Sync:connecting");
+    HeapDiagnosticPhase http_phase(MemoryPhase::PrimaryHttp);
     esp_err_t err = esp_http_client_perform(client);
     int socket_error = esp_http_client_get_errno(client);
     int status = esp_http_client_get_status_code(client);
@@ -252,6 +254,7 @@ static bool post_payload(const char *url, const char *key, const char *payload,
     if (err == ESP_OK && status == 422) s_backlight_control_supported = false;
     if (status_out) *status_out = status;
     esp_http_client_cleanup(client);
+    http_phase.finish();
     return err == ESP_OK && status == 200 && !response->overflow;
 }
 
@@ -435,7 +438,9 @@ bool web_sync_poll(const char *url, const char *key, const char *firmware,
     bool ok = post_payload(url, key, payload, response.get(), &status);
     free(payload);
     if (!ok) return false;
+    HeapDiagnosticPhase json_phase(MemoryPhase::PrimaryJson);
     cJSON *decoded = cJSON_ParseWithLength(response->data, response->used);
+    json_phase.parsed(decoded != nullptr);
     if (!decoded) { set_diagnostic("Sync:invalid JSON"); return false; }
     cJSON *revision = cJSON_GetObjectItemCaseSensitive(decoded, "revision");
     cJSON *device_id = cJSON_GetObjectItemCaseSensitive(decoded, "device_id");
@@ -511,11 +516,15 @@ bool web_sync_probe_bridge(const char *url, const char *key,
         return false;
     }
     esp_http_client_set_header(client, "Accept-Encoding", "identity");
+    HeapDiagnosticPhase http_phase(MemoryPhase::PrimaryHttp);
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    http_phase.finish();
     if (err != ESP_OK || status != 200 || response->overflow) return false;
+    HeapDiagnosticPhase json_phase(MemoryPhase::PrimaryJson);
     cJSON *decoded = cJSON_ParseWithLength(response->data, response->used);
+    json_phase.parsed(decoded != nullptr);
     if (!decoded) { set_diagnostic("Sync:invalid JSON"); return false; }
     cJSON *version = cJSON_GetObjectItemCaseSensitive(decoded, "version");
     cJSON *id = cJSON_GetObjectItemCaseSensitive(decoded, "bridge_id");
