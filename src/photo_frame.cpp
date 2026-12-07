@@ -127,6 +127,10 @@ static int64_t server_anchor = 0, monotonic_anchor = 0, context_poll = 0, card_r
 // Uptime of the last context request actually sent; context_poll may be moved
 // earlier to schedule a poll, so throttling must not be based on it.
 static int64_t context_requested = 0;
+// An expired card stays on screen until the bridge sends its replacement (or
+// drops the block), but not longer than this past its expiry, so a card cannot
+// linger indefinitely while the bridge is unreachable.
+static constexpr int64_t kCardStaleGraceS = 120;
 static bool context_known = false;
 static char confirmed_timezone[40] = {}, confirmed_posix_timezone[48] = {};
 static lv_obj_t *clock_label = nullptr, *date_label = nullptr, *clock_panel = nullptr;
@@ -813,8 +817,10 @@ static void tick(lv_timer_t *) {
         bool present[3] = {};
         for (int i = 0; i < photo_state()->context.count; ++i) {
           int n = slot(photo_state()->context.blocks[i].kind); present[n] = true;
-          if (photo_state()->context.blocks[i].expires_at <= server_now()) clear_card(n);
-          else if (photo_state()->cards[n].pixels && !strcmp(photo_state()->cards[n].meta.id, photo_state()->context.blocks[i].id) && !strcmp(photo_state()->cards[n].meta.sha256, photo_state()->context.blocks[i].sha256) && photo_state()->cards[n].meta.width == photo_state()->context.blocks[i].width && photo_state()->cards[n].meta.height == photo_state()->context.blocks[i].height) {
+          // An already expired block leaves the shown card alone: tick() keeps it
+          // within the grace period while the replacement is being fetched.
+          if (photo_state()->context.blocks[i].expires_at <= server_now()) continue;
+          if (photo_state()->cards[n].pixels && !strcmp(photo_state()->cards[n].meta.id, photo_state()->context.blocks[i].id) && !strcmp(photo_state()->cards[n].meta.sha256, photo_state()->context.blocks[i].sha256) && photo_state()->cards[n].meta.width == photo_state()->context.blocks[i].width && photo_state()->cards[n].meta.height == photo_state()->context.blocks[i].height) {
             photo_state()->cards[n].meta = photo_state()->context.blocks[i]; lv_obj_set_pos(photo_state()->cards[n].object, photo_state()->cards[n].meta.x, photo_state()->cards[n].meta.y);
           }
         }
@@ -923,11 +929,15 @@ static void tick(lv_timer_t *) {
   if (completed && result.staging) { heap_caps_free(result.staging); result.staging = nullptr; }
   if (overlay && context_known) {
     bool expired = false;
-    for (int i = 0; i < 3; ++i) if (photo_state()->cards[i].pixels && photo_state()->cards[i].meta.expires_at <= server_now()) { clear_card(i); expired = true; }
+    const int64_t server_s = server_now();
+    for (int i = 0; i < 3; ++i) if (photo_state()->cards[i].pixels && photo_state()->cards[i].meta.expires_at <= server_s) {
+      expired = true;
+      if (server_s - photo_state()->cards[i].meta.expires_at >= kCardStaleGraceS) clear_card(i);
+    }
     // Bridge cards live at most a few minutes (an event card also ends at the
-    // event start/end). Ask for the replacement now instead of leaving the slot
-    // empty until the next 60 s context poll, but never sooner than 10 s after
-    // the previous poll (the poll fires once now - context_poll >= 60).
+    // event start/end). The expired card stays visible; ask for its replacement
+    // now instead of waiting for the next 60 s context poll, but never sooner
+    // than 10 s after the previous poll (the poll fires once now - context_poll >= 60).
     if (expired && context_poll != 0) {
       const int64_t now_s = esp_timer_get_time() / 1000000;
       const int64_t due = now_s > context_requested + 10 ? now_s : context_requested + 10;
