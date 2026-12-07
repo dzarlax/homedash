@@ -17,6 +17,9 @@
 #include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <algorithm>
+#include <string>
+#include <unordered_map>
 #include <cmath>
 #include <cctype>
 #include <cstring>
@@ -55,19 +58,29 @@ static lv_color_t *canvas_buf       = NULL;
 
 // Schedule elements
 static lv_obj_t *lbl_sched_title = NULL;
-static lv_obj_t *hero_event_card = NULL;
-static lv_obj_t *lbl_hero_status = NULL;
-static lv_obj_t *lbl_hero_title  = NULL;
-static lv_obj_t *lbl_hero_time   = NULL;
 static lv_obj_t *lbl_day_context = NULL;
-static lv_obj_t *lbl_day_summary = NULL;
-#define INITIAL_EVENT_LINES 16
-static std::vector<lv_obj_t *> lbl_events(INITIAL_EVENT_LINES, nullptr);
+// One list row per timed event: calendar-coloured left edge, time, title, status.
+struct day_event_row_t {
+    lv_obj_t *row;
+    lv_obj_t *time;
+    lv_obj_t *title;
+    lv_obj_t *status;
+    // Last applied style, so the 5 s calendar refresh does not restyle (and redraw) unchanged rows.
+    int8_t kind;      // -1 unset, 0 plain, 1 in progress, 2 next
+    int16_t cal_idx;  // -1 unset
+};
+#define INITIAL_EVENT_ROWS 12
+#define DAY_ALLDAY_CHIPS 3
+static std::vector<day_event_row_t> event_rows;
 static lv_obj_t *events_scroll = NULL;  // scrollable container for events
 static lv_obj_t *lbl_no_events = NULL;
+static lv_obj_t *lbl_past_events = NULL; // "Done 2: ..." line for finished events today
+static lv_obj_t *allday_row = NULL;
+static lv_obj_t *allday_chips[DAY_ALLDAY_CHIPS] = {};
 static lv_obj_t *btn_today     = NULL;
-static lv_obj_t *now_line      = NULL;   // "current time" indicator line
-static lv_obj_t *right_panel_ref = NULL; // for positioning now_line
+static lv_obj_t *right_panel_ref = NULL;
+static lv_obj_t *lbl_clock = NULL;
+static lv_obj_t *lbl_date_weekday = NULL;
 
 // Transport panel elements
 static lv_obj_t *lbl_transport_out = NULL;
@@ -606,37 +619,51 @@ static void update_schedule_title(int y, int m, int d)
         ui_dashboard_update_ha_calendar(&waiting);
     }
     if (is_today(y, m, d)) {
-        set_static_ui_label(lbl_sched_title, "Расписание");
+        set_static_ui_label(lbl_sched_title, "Сегодня");
         if (btn_today) lv_obj_add_flag(btn_today, LV_OBJ_FLAG_HIDDEN);
     } else {
         unbind_static_ui_label(lbl_sched_title);
-        char buf[48];
-        const char *mon = (m >= 1 && m <= 12) ? ui_month_name(m - 1) : "???";
-        snprintf(buf, sizeof(buf), "%s: %s %d", ui_text("Расписание"), mon, d);
+        struct tm date_tm = {};
+        date_tm.tm_year = y - 1900;
+        date_tm.tm_mon = m - 1;
+        date_tm.tm_mday = d;
+        date_tm.tm_hour = 12;
+        char date[40], buf[72];
+        ui_format_day_month(date, sizeof(date), m - 1, d);
+        if (m >= 1 && m <= 12 && mktime(&date_tm) != (time_t)-1)
+            snprintf(buf, sizeof(buf), "%s, %s", ui_day_name_full((date_tm.tm_wday + 6) % 7), date);
+        else snprintf(buf, sizeof(buf), "%s", date);
         lv_label_set_text(lbl_sched_title, buf);
         if (btn_today) lv_obj_clear_flag(btn_today, LV_OBJ_FLAG_HIDDEN);
     }
 }
 
+static const char *event_count_word(int count)
+{
+    if (!strcmp(ui_strings_locale(), "en")) return ui_text(count == 1 ? "событие" : "событий");
+    int tens = count % 100, ones = count % 10;
+    if (tens >= 11 && tens <= 14) return ui_text("событий");
+    if (ones == 1) return ui_text("событие");
+    if (ones >= 2 && ones <= 4) return ui_text("события");
+    return ui_text("событий");
+}
+
 static void update_day_context(int y, int m, int d, int event_count)
 {
-    if (!lbl_day_context || !lbl_day_summary || m < 1 || m > 12) return;
+    (void)y; (void)d;
+    if (!lbl_day_context || m < 1 || m > 12) return;
 
     if (event_count < 0) {
-        lv_label_set_text(lbl_day_context, ui_text("Расписание"));
-        lv_label_set_text(lbl_day_summary, event_count == -2 ? ui_text("Нет данных календаря") : ui_text("Загружаю расписание"));
+        lv_label_set_text(lbl_day_context, event_count == -2 ? ui_text("Нет данных календаря") : ui_text("Загружаю расписание"));
         return;
     }
-
     if (event_count == 0) {
         lv_label_set_text(lbl_day_context, ui_text("Свободный день"));
-    } else {
-        char summary[40];
-        snprintf(summary, sizeof(summary), "%d %s", event_count,
-                 event_count == 1 ? ui_text("событие") : (event_count < 5 ? ui_text("события") : ui_text("событий")));
-        lv_label_set_text(lbl_day_context, summary);
+        return;
     }
-    lv_label_set_text(lbl_day_summary, is_today(y, m, d) ? ui_text("Сегодня") : ui_text("Выбранный день"));
+    char summary[40];
+    snprintf(summary, sizeof(summary), "%d %s", event_count, event_count_word(event_count));
+    lv_label_set_text(lbl_day_context, summary);
 }
 
 static void calendar_click_cb(lv_event_t *e)
@@ -695,7 +722,14 @@ static void update_week_selection(void)
         bool selected = week_dates[i].year == sel_year &&
                         week_dates[i].month == sel_month &&
                         week_dates[i].day == sel_day;
-        lv_obj_set_style_bg_color(week_day_buttons[i], selected ? COLOR_ACCENT : COLOR_CARD, 0);
+        // Chip 0 is always today: the strip starts from the current date.
+        const bool today = i == 0;
+        lv_obj_set_style_bg_color(week_day_buttons[i], selected ? COLOR_HIGHLIGHT : COLOR_CARD, 0);
+        lv_obj_set_style_border_width(week_day_buttons[i], today && !selected ? 2 : 0, 0);
+        if (week_day_labels[i]) {
+            lv_obj_set_style_text_color(week_day_labels[i],
+                selected ? lv_color_white() : (today ? COLOR_HIGHLIGHT : COLOR_TEXT_DIM), 0);
+        }
     }
 }
 
@@ -998,6 +1032,48 @@ static lv_obj_t *day_static_label(lv_obj_t *parent, int x, int y, int w, const c
     return label;
 }
 
+// LONG_DOT only truncates within a fixed height; pin it to one line of the label's font.
+static void single_line_dot(lv_obj_t *label, int extra_height = 0)
+{
+    const lv_font_t *font = lv_obj_get_style_text_font(label, 0);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+    lv_obj_set_height(label, lv_font_get_line_height(font) + extra_height);
+}
+
+static constexpr int kDayListWidth = 594;
+static constexpr int kDayRowHeight = 40;
+static constexpr int kDayRowStatusWidth = 176;
+static constexpr int kDayCardHeight = 440;
+
+static day_event_row_t create_event_row(void)
+{
+    day_event_row_t r = {};
+    r.kind = -1;
+    r.cal_idx = -1;
+    r.row = lv_obj_create(events_scroll);
+    lv_obj_remove_style_all(r.row);
+    lv_obj_set_size(r.row, kDayListWidth, kDayRowHeight);
+    lv_obj_set_style_radius(r.row, 8, 0);
+    lv_obj_set_style_bg_color(r.row, COLOR_PANEL, 0);
+    lv_obj_set_style_bg_opa(r.row, LV_OPA_TRANSP, 0);
+    // A 4 px left edge carries the calendar colour without an extra object per row.
+    lv_obj_set_style_border_side(r.row, LV_BORDER_SIDE_LEFT, 0);
+    lv_obj_set_style_border_width(r.row, 4, 0);
+    lv_obj_clear_flag(r.row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(r.row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(r.row, LV_OBJ_FLAG_EVENT_BUBBLE);
+    r.time = day_label(r.row, 14, 10, 112, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lv_label_set_long_mode(r.time, LV_LABEL_LONG_CLIP);
+    r.title = day_label(r.row, 132, 10, kDayListWidth - 144, "", &font_montserrat_16_cyr, COLOR_TEXT);
+    single_line_dot(r.title);
+    r.status = day_label(r.row, kDayListWidth - kDayRowStatusWidth - 12, 10, kDayRowStatusWidth, "",
+                         &font_montserrat_16_cyr, COLOR_HIGHLIGHT);
+    lv_label_set_long_mode(r.status, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_align(r.status, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_add_flag(r.row, LV_OBJ_FLAG_HIDDEN);
+    return r;
+}
+
 static void create_day_planner(lv_obj_t *page)
 {
     // This is intentionally an overlay: the original dashboard stays below it
@@ -1010,10 +1086,13 @@ static void create_day_planner(lv_obj_t *page)
     lv_obj_set_style_bg_opa(surface, LV_OPA_COVER, 0);
     lv_obj_clear_flag(surface, LV_OBJ_FLAG_SCROLLABLE);
 
-    lbl_datetime = day_static_label(surface, 28, 18, 600, "План на день", &font_montserrat_24_cyr, COLOR_TEXT);
-    day_static_label(surface, 28, 54, 240, "НЕДЕЛЯ", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-
-    day_static_label(surface, 670, 20, 326, "Погода и транспорт", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    // ---- Header: clock, date, week strip, current weather ----
+    lbl_clock = day_label(surface, 24, 8, 134, "--:--", &lv_font_montserrat_48, COLOR_TEXT);
+    lv_label_set_long_mode(lbl_clock, LV_LABEL_LONG_CLIP);
+    lbl_date_weekday = day_label(surface, 164, 14, 184, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    single_line_dot(lbl_date_weekday);
+    lbl_datetime = day_label(surface, 164, 36, 184, "", &font_montserrat_24_cyr, COLOR_TEXT);
+    single_line_dot(lbl_datetime);
 
     int y, m, d;
     get_today_date(&y, &m, &d);
@@ -1022,7 +1101,6 @@ static void create_day_planner(lv_obj_t *page)
         sel_month = m;
         sel_day = d;
     }
-    update_day_context(sel_year, sel_month, sel_day, -1);
     struct tm week_tm = {};
     week_tm.tm_year = y - 1900;
     week_tm.tm_mon = m - 1;
@@ -1037,88 +1115,111 @@ static void create_day_planner(lv_obj_t *page)
         week_dates[i].day = date_tm.tm_mday;
         lv_obj_t *day = lv_obj_create(surface);
         lv_obj_remove_style_all(day);
-        lv_obj_set_size(day, 78, 58);
-        lv_obj_set_pos(day, 28 + i * 86, 78);
+        lv_obj_set_size(day, 56, 52);
+        lv_obj_set_pos(day, 352 + i * 62, 10);
         lv_obj_set_style_radius(day, 10, 0);
-        lv_obj_set_style_bg_color(day, i == 0 ? COLOR_ACCENT : COLOR_CARD, 0);
+        lv_obj_set_style_bg_color(day, COLOR_CARD, 0);
         lv_obj_set_style_bg_opa(day, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_color(day, COLOR_HIGHLIGHT, 0);
         lv_obj_add_flag(day, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(day, LV_OBJ_FLAG_SCROLLABLE);
         char buf[24];
         snprintf(buf, sizeof(buf), "%s\n%d", weekday_name(date_tm.tm_wday), week_dates[i].day);
-        lv_obj_t *label = day_label(day, 0, 7, 78, buf, &font_montserrat_16_cyr,
-                                    i == 0 ? COLOR_HIGHLIGHT : COLOR_TEXT_DIM);
+        lv_obj_t *label = day_label(day, 0, 6, 56, buf, &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+        lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
         lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
         week_day_buttons[i] = day;
         week_day_labels[i] = label;
-        if (i == 0) {
-            lv_obj_t *dot = lv_obj_create(day);
-            lv_obj_remove_style_all(dot);
-            lv_obj_set_size(dot, 6, 6);
-            lv_obj_set_pos(dot, 36, 46);
-            lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
-            lv_obj_set_style_bg_color(dot, COLOR_HIGHLIGHT, 0);
-        }
-        week_day_buttons[i] = day;
         lv_obj_add_event_cb(day, week_day_click_cb, LV_EVENT_CLICKED, &week_dates[i]);
     }
+
+    // Reuse the existing 48px canvas and buffer rather than allocating another image.
+    if (weather_canvas && canvas_buf) {
+        lv_obj_set_parent(weather_canvas, surface);
+        lv_obj_set_pos(weather_canvas, 794, 12);
+        lv_obj_clear_flag(weather_canvas, LV_OBJ_FLAG_HIDDEN);
+        lv_canvas_fill_bg(weather_canvas, COLOR_BG, LV_OPA_COVER);
+    }
+    lbl_topbar_temp = day_label(surface, 850, 10, 150, "--", &font_montserrat_24_cyr, COLOR_TEXT);
+    lv_label_set_long_mode(lbl_topbar_temp, LV_LABEL_LONG_CLIP);
+    lbl_day_city = day_label(surface, 850, 40, 150, ui_has_preferences ? ui_preferences.city : WEATHER_CITY,
+                             &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    single_line_dot(lbl_day_city);
 
     lbl_connection_status = day_static_label(surface, 28, 519, 968, "Подключение…",
                                       &font_montserrat_16_cyr, COLOR_TEXT_DIM);
     lv_label_set_long_mode(lbl_connection_status, LV_LABEL_LONG_DOT);
     lv_obj_set_height(lbl_connection_status, 19);
 
-    lv_obj_t *plan = make_card(surface, 28, 154, 622, 360);
+    // ---- Left: the whole day as a list ----
+    lv_obj_t *plan = make_card(surface, 24, 74, 630, kDayCardHeight);
     page1_schedule_panel = plan;
-    lbl_sched_title = day_static_label(plan, 18, 15, 290, "Сегодня", &font_montserrat_24_cyr, COLOR_TEXT);
-    lbl_day_context = day_label(plan, 330, 18, 260, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-    lbl_day_summary = day_label(plan, 330, 38, 260, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-    lbl_calendar_freshness = day_label(plan, 18, 332, 580, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-    hero_event_card = make_card(plan, 16, 66, 590, 146);
-    lv_obj_set_style_bg_color(hero_event_card, COLOR_PANEL, 0);
-    lbl_hero_status = day_static_label(hero_event_card, 14, 10, 540, "Следующее", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-    lbl_hero_title = day_static_label(hero_event_card, 14, 35, 540, "Нет событий", &font_montserrat_24_cyr, COLOR_TEXT);
-    lv_label_set_long_mode(lbl_hero_title, LV_LABEL_LONG_WRAP);
-    lv_obj_set_height(lbl_hero_title, 60);
-    lbl_hero_time = day_label(hero_event_card, 14, 108, 540, "", &font_montserrat_16_cyr, COLOR_HIGHLIGHT);
+    lbl_sched_title = day_static_label(plan, 18, 12, 300, "Сегодня", &font_montserrat_24_cyr, COLOR_TEXT);
+    single_line_dot(lbl_sched_title);
+    lbl_day_context = day_label(plan, 320, 18, 292, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    single_line_dot(lbl_day_context);
+    lv_obj_set_style_text_align(lbl_day_context, LV_TEXT_ALIGN_RIGHT, 0);
+    update_day_context(sel_year, sel_month, sel_day, -1);
+
+    allday_row = lv_obj_create(plan);
+    lv_obj_remove_style_all(allday_row);
+    lv_obj_set_pos(allday_row, 18, 50);
+    lv_obj_set_size(allday_row, kDayListWidth, 30);
+    lv_obj_set_flex_flow(allday_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(allday_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(allday_row, 8, 0);
+    lv_obj_clear_flag(allday_row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *allday_label = day_static_label(allday_row, 0, 0, LV_SIZE_CONTENT, "Весь день",
+                                              &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lv_label_set_long_mode(allday_label, LV_LABEL_LONG_CLIP);
+    for (int i = 0; i < DAY_ALLDAY_CHIPS; i++) {
+        lv_obj_t *chip = day_label(allday_row, 0, 0, LV_SIZE_CONTENT, "", &font_montserrat_16_cyr, COLOR_TEXT);
+        lv_obj_set_style_bg_color(chip, COLOR_PANEL, 0);
+        lv_obj_set_style_bg_opa(chip, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(chip, 8, 0);
+        lv_obj_set_style_pad_hor(chip, 10, 0);
+        lv_obj_set_style_pad_ver(chip, 4, 0);
+        lv_label_set_long_mode(chip, LV_LABEL_LONG_CLIP);
+        allday_chips[i] = chip;
+    }
+    lv_obj_add_flag(allday_row, LV_OBJ_FLAG_HIDDEN);
+
+    lbl_calendar_freshness = day_label(plan, 18, kDayCardHeight - 26, kDayListWidth, "",
+                                       &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    single_line_dot(lbl_calendar_freshness);
     events_scroll = lv_obj_create(plan);
     lv_obj_remove_style_all(events_scroll);
-    lv_obj_set_size(events_scroll, 590, 102);
-    lv_obj_set_pos(events_scroll, 16, 224);
+    lv_obj_set_pos(events_scroll, 18, 50);
+    lv_obj_set_size(events_scroll, kDayListWidth + 8, kDayCardHeight - 50 - 30);
     lv_obj_set_flex_flow(events_scroll, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(events_scroll, 10, 0);
+    lv_obj_set_style_pad_row(events_scroll, 4, 0);
     lv_obj_set_scroll_dir(events_scroll, LV_DIR_VER);
     lv_obj_remove_flag(events_scroll, LV_OBJ_FLAG_SCROLL_CHAIN_HOR);
     lv_obj_set_scrollbar_mode(events_scroll, LV_SCROLLBAR_MODE_AUTO);
     lv_obj_set_style_bg_color(events_scroll, COLOR_TEXT_DIM, LV_PART_SCROLLBAR);
     lv_obj_set_style_bg_opa(events_scroll, LV_OPA_COVER, LV_PART_SCROLLBAR);
     lv_obj_set_style_width(events_scroll, 4, LV_PART_SCROLLBAR);
-    for (int i = 0; i < INITIAL_EVENT_LINES; i++) {
-        lbl_events[i] = day_label(events_scroll, 0, 0, 580, "", &font_montserrat_16_cyr, COLOR_TEXT);
-        if (i >= 3) lv_obj_add_flag(lbl_events[i], LV_OBJ_FLAG_HIDDEN);
-    }
-    lbl_no_events = day_static_label(events_scroll, 0, 0, 580, "Нет событий", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lbl_past_events = day_label(events_scroll, 0, 0, kDayListWidth, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lv_obj_set_style_pad_left(lbl_past_events, 18, 0);
+    lv_obj_set_style_pad_ver(lbl_past_events, 4, 0);
+    single_line_dot(lbl_past_events, 8);
+    lv_obj_add_flag(lbl_past_events, LV_OBJ_FLAG_HIDDEN);
+    lbl_no_events = day_static_label(events_scroll, 0, 0, kDayListWidth, "Нет событий", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lv_label_set_long_mode(lbl_no_events, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_pad_left(lbl_no_events, 18, 0);
+    lv_obj_set_style_pad_top(lbl_no_events, 12, 0);
+    event_rows.clear();
+    for (int i = 0; i < INITIAL_EVENT_ROWS; i++) event_rows.push_back(create_event_row());
 
+    // ---- Right: transport first (most time-sensitive), then weather, then air ----
     lv_obj_t *right = lv_obj_create(surface);
     lv_obj_remove_style_all(right);
-    lv_obj_set_pos(right, 670, 66);
-    lv_obj_set_size(right, 326, 448);
+    lv_obj_set_pos(right, 670, 74);
+    lv_obj_set_size(right, 330, kDayCardHeight);
     lv_obj_clear_flag(right, LV_OBJ_FLAG_SCROLLABLE);
     page1_overview_panel = right;
-    day_weather_card = make_card(right, 0, 0, 326, 196);
-    lbl_day_city = day_label(day_weather_card, 18, 12, 290, ui_has_preferences ? ui_preferences.city : WEATHER_CITY,
-              &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-    // Reuse the existing 48px canvas and buffer rather than allocating another image.
-    if (weather_canvas && canvas_buf) {
-        lv_obj_set_parent(weather_canvas, day_weather_card);
-        lv_obj_set_pos(weather_canvas, 18, 48);
-        lv_obj_clear_flag(weather_canvas, LV_OBJ_FLAG_HIDDEN);
-    }
-    lbl_topbar_temp = day_label(day_weather_card, 92, 36, 215, "--", &lv_font_montserrat_48, COLOR_TEXT);
-    lbl_weather_condition = day_static_label(day_weather_card, 18, 99, 290, "Нет данных о погоде", &font_montserrat_16_cyr, COLOR_TEXT);
-    lbl_weather_detail = day_label(day_weather_card, 18, 124, 290, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-    lbl_weather_freshness = day_label(day_weather_card, 18, 151, 290, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-    lv_label_set_long_mode(lbl_weather_freshness, LV_LABEL_LONG_WRAP);
-    day_transport_card = make_card(right, 0, 208, 326, 136);
+
+    day_transport_card = make_card(right, 0, 0, 326, 136);
     day_static_label(day_transport_card, 18, 10, 290, "ТРАНСПОРТ", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
     lbl_transport_out = lv_spangroup_create(day_transport_card);
     lv_obj_set_pos(lbl_transport_out, 18, 36);
@@ -1136,10 +1237,19 @@ static void create_day_planner(lv_obj_t *page)
     lv_spangroup_set_overflow(lbl_transport_in, LV_SPAN_OVERFLOW_ELLIPSIS);
     lbl_transport_freshness = day_label(day_transport_card, 18, 90, 290, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
     lv_label_set_long_mode(lbl_transport_freshness, LV_LABEL_LONG_WRAP);
-    day_air_card = make_card(right, 0, 356, 326, 92);
-    day_static_label(day_air_card, 18, 8, 290, "ВОЗДУХ ДОМА", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-    lbl_air_primary = day_static_label(day_air_card, 18, 34, 290, "Гостиная: нет данных CO2", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
-    lbl_air_detail = day_static_label(day_air_card, 18, 60, 290, "Кабинет: нет данных CO2", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+
+    day_weather_card = make_card(right, 0, 148, 326, 180);
+    day_static_label(day_weather_card, 18, 10, 290, "ПОГОДА", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lbl_weather_condition = day_static_label(day_weather_card, 18, 38, 290, "Нет данных о погоде", &font_montserrat_24_cyr, COLOR_TEXT);
+    single_line_dot(lbl_weather_condition);
+    lbl_weather_detail = day_label(day_weather_card, 18, 74, 290, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lbl_weather_freshness = day_label(day_weather_card, 18, 104, 290, "", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lv_label_set_long_mode(lbl_weather_freshness, LV_LABEL_LONG_WRAP);
+
+    day_air_card = make_card(right, 0, 340, 326, 100);
+    day_static_label(day_air_card, 18, 10, 290, "ВОЗДУХ ДОМА", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lbl_air_primary = day_static_label(day_air_card, 18, 38, 290, "Гостиная: нет данных CO2", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
+    lbl_air_detail = day_static_label(day_air_card, 18, 64, 290, "Кабинет: нет данных CO2", &font_montserrat_16_cyr, COLOR_TEXT_DIM);
     update_week_selection();
 }
 
@@ -1311,79 +1421,6 @@ void ui_dashboard_create(void)
     set_static_ui_label(btn_lbl, "Сегодня");
     lv_obj_center(btn_lbl);
 
-    // Hero event: the active or next calendar item is the primary glance target.
-    hero_event_card = lv_obj_create(right_panel);
-    lv_obj_remove_style_all(hero_event_card);
-    lv_obj_set_size(hero_event_card, 559, 130);
-    lv_obj_set_pos(hero_event_card, 20, 44);
-    lv_obj_set_style_bg_color(hero_event_card, COLOR_CARD, 0);
-    lv_obj_set_style_bg_opa(hero_event_card, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(hero_event_card, 8, 0);
-    lv_obj_set_style_pad_all(hero_event_card, 12, 0);
-    lv_obj_clear_flag(hero_event_card, LV_OBJ_FLAG_SCROLLABLE);
-
-    lbl_hero_status = lv_label_create(hero_event_card);
-    lv_obj_set_style_text_color(lbl_hero_status, COLOR_TEXT_DIM, 0);
-    lv_obj_set_style_text_font(lbl_hero_status, &font_montserrat_16_cyr, 0);
-    lv_obj_set_width(lbl_hero_status, 535);
-    set_static_ui_label(lbl_hero_status, "Следующее");
-    lv_obj_set_pos(lbl_hero_status, 12, 10);
-
-    lbl_hero_title = lv_label_create(hero_event_card);
-    lv_obj_set_style_text_color(lbl_hero_title, COLOR_TEXT, 0);
-    lv_obj_set_style_text_font(lbl_hero_title, &font_montserrat_24_cyr, 0);
-    lv_obj_set_width(lbl_hero_title, 535);
-    lv_label_set_long_mode(lbl_hero_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    set_static_ui_label(lbl_hero_title, "Нет событий");
-    lv_obj_set_pos(lbl_hero_title, 12, 38);
-
-    lbl_hero_time = lv_label_create(hero_event_card);
-    lv_obj_set_style_text_color(lbl_hero_time, COLOR_HIGHLIGHT, 0);
-    lv_obj_set_style_text_font(lbl_hero_time, &font_montserrat_16_cyr, 0);
-    lv_obj_set_width(lbl_hero_time, 535);
-    lv_label_set_long_mode(lbl_hero_time, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_label_set_text(lbl_hero_time, "");
-    lv_obj_set_pos(lbl_hero_time, 12, 88);
-
-    // Compact event area for the remaining events.
-    events_scroll = lv_obj_create(right_panel);
-    lv_obj_remove_style_all(events_scroll);
-    lv_obj_set_size(events_scroll, 579, 225);
-    lv_obj_set_pos(events_scroll, 0, 185);
-    lv_obj_set_style_bg_opa(events_scroll, LV_OPA_TRANSP, 0);
-    lv_obj_set_flex_flow(events_scroll, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_pad_row(events_scroll, 4, 0);
-    lv_obj_set_style_pad_left(events_scroll, 20, 0);
-    lv_obj_set_scroll_dir(events_scroll, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(events_scroll, LV_SCROLLBAR_MODE_AUTO);
-    lv_obj_set_style_bg_color(events_scroll, COLOR_TEXT_DIM, LV_PART_SCROLLBAR);
-    lv_obj_set_style_width(events_scroll, 4, LV_PART_SCROLLBAR);
-
-    for (int i = 0; i < INITIAL_EVENT_LINES; i++) {
-        lbl_events[i] = lv_label_create(events_scroll);
-        lv_obj_set_style_text_color(lbl_events[i], COLOR_TEXT, 0);
-        lv_obj_set_style_text_font(lbl_events[i], &font_montserrat_16_cyr, 0);
-        lv_obj_set_width(lbl_events[i], 539);
-        lv_label_set_long_mode(lbl_events[i], LV_LABEL_LONG_SCROLL_CIRCULAR);
-        lv_label_set_text(lbl_events[i], "");
-        lv_obj_add_flag(lbl_events[i], LV_OBJ_FLAG_HIDDEN);
-    }
-
-    // "No events" fallback
-    lbl_no_events = lv_label_create(events_scroll);
-    lv_obj_set_style_text_color(lbl_no_events, COLOR_TEXT_DIM, 0);
-    lv_obj_set_style_text_font(lbl_no_events, &font_montserrat_16_cyr, 0);
-    set_static_ui_label(lbl_no_events, "Нет событий");
-
-    // "Now" time indicator line
-    now_line = lv_obj_create(events_scroll);
-    lv_obj_remove_style_all(now_line);
-    lv_obj_set_size(now_line, 539, 2);
-    lv_obj_set_style_bg_color(now_line, COLOR_NOW, 0);
-    lv_obj_set_style_bg_opa(now_line, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(now_line, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(now_line, LV_OBJ_FLAG_HIDDEN);
-
     lv_obj_t *tr_sep = lv_obj_create(right_panel);
     lv_obj_remove_style_all(tr_sep);
     lv_obj_set_size(tr_sep, 559, 1);
@@ -1511,7 +1548,7 @@ void ui_dashboard_update_weather(const bridge_weather_t *data)
     if (weather_canvas && canvas_buf) {
         if (!ui_has_preferences || ui_preferences.visible_weather) lv_obj_clear_flag(weather_canvas, LV_OBJ_FLAG_HIDDEN);
         if (data->weather_code != last_weather_code) {
-            weather_icon_draw(weather_canvas, data->weather_code, COLOR_CARD);
+            weather_icon_draw(weather_canvas, data->weather_code, COLOR_BG);
             last_weather_code = data->weather_code;
         }
     }
@@ -1530,6 +1567,99 @@ void ui_dashboard_update_weather(const bridge_weather_t *data)
                             data->daily[0].temp_min, data->daily[0].temp_max);
         unbind_static_ui_label(lbl_weather_detail); lv_label_set_text(lbl_weather_detail, buf);
     }
+}
+
+// LV_LABEL_LONG_DOT rewrites the stored text with "...", so lv_label_get_text()
+// cannot tell whether the source text changed. Keep the last source text instead.
+static std::unordered_map<const lv_obj_t *, std::string> label_source_text;
+
+static void set_label_if_changed(lv_obj_t *label, const char *text)
+{
+    if (!label || !text) return;
+    auto it = label_source_text.find(label);
+    if (it != label_source_text.end() && it->second == text) return;
+    label_source_text[label] = text;
+    lv_label_set_text(label, text);
+}
+
+static void set_hidden(lv_obj_t *obj, bool hidden)
+{
+    if (!obj || lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN) == hidden) return;
+    if (hidden) lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_clear_flag(obj, LV_OBJ_FLAG_HIDDEN);
+}
+
+// Chips size to their text, so long all-day titles are shortened here (UTF-8 safe).
+static void copy_chip_text(char *out, size_t size, const char *text, const char *suffix)
+{
+    constexpr int kMaxChars = 20;
+    size_t len = 0;
+    int chars = 0;
+    while (text[len] && chars < kMaxChars) {
+        len++;
+        while ((text[len] & 0xC0) == 0x80) len++;
+        chars++;
+    }
+    snprintf(out, size, "%.*s%s%s", (int)len, text, text[len] ? "..." : "", suffix);
+}
+
+static void set_event_list_top(bool with_all_day)
+{
+    if (!events_scroll) return;
+    const int top = with_all_day ? 88 : 50;
+    if (lv_obj_get_y(events_scroll) == top) return;
+    lv_obj_set_pos(events_scroll, 18, top);
+    lv_obj_set_height(events_scroll, kDayCardHeight - top - 30);
+}
+
+static void hide_event_rows_from(size_t first)
+{
+    for (size_t i = first; i < event_rows.size(); i++) set_hidden(event_rows[i].row, true);
+}
+
+static void show_event_list_message(const char *key, const char *detail_key)
+{
+    if (!lbl_no_events) return;
+    if (!detail_key) {
+        label_source_text.erase(lbl_no_events);
+        set_static_ui_label(lbl_no_events, key);
+    } else {
+        unbind_static_ui_label(lbl_no_events);
+        char text[192];
+        snprintf(text, sizeof(text), "%s\n%s", ui_text(key), ui_text(detail_key));
+        set_label_if_changed(lbl_no_events, text);
+    }
+    set_hidden(lbl_no_events, false);
+}
+
+static void apply_event_row(day_event_row_t &r, const bridge_cal_event_t &ev, int kind, const char *status)
+{
+    char time_buf[24];
+    snprintf(time_buf, sizeof(time_buf), "%02d:%02d-%02d:%02d", ev.start_hour, ev.start_min, ev.end_hour, ev.end_min);
+    set_label_if_changed(r.time, time_buf);
+    set_label_if_changed(r.title, ev.summary);
+    set_label_if_changed(r.status, status);
+    const int title_w = status[0] ? kDayListWidth - 132 - kDayRowStatusWidth - 20 : kDayListWidth - 144;
+    if (lv_obj_get_style_width(r.title, 0) != title_w) lv_obj_set_width(r.title, title_w);
+    if (r.kind != kind) {
+        lv_obj_set_style_bg_opa(r.row, kind == 1 ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+        lv_obj_set_style_text_color(r.status, kind == 1 ? COLOR_NOW : COLOR_HIGHLIGHT, 0);
+        lv_obj_set_style_text_color(r.time, kind == 1 ? COLOR_TEXT : COLOR_TEXT_DIM, 0);
+        r.kind = (int8_t)kind;
+    }
+    if (r.cal_idx != ev.cal_idx) {
+        lv_obj_set_style_border_color(r.row, cal_color(ev.cal_idx), 0);
+        r.cal_idx = ev.cal_idx;
+    }
+    set_hidden(r.row, false);
+}
+
+static int event_end_minute(const bridge_cal_event_t &ev)
+{
+    const int start = ev.start_hour * 60 + ev.start_min;
+    const int end = ev.end_hour * 60 + ev.end_min;
+    // An event that ends at midnight (or wraps past it) runs to the end of this day.
+    return end <= start ? 24 * 60 : end;
 }
 
 void ui_dashboard_update_ha_calendar(const bridge_cal_data_t *data)
@@ -1551,20 +1681,18 @@ void ui_dashboard_update_ha_calendar(const bridge_cal_data_t *data)
     if (!data || !data->valid) {
         ui_calendar_snapshot.valid = false;
         last_cal_event_count = -2;
-        update_day_context(sel_year, sel_month, sel_day, show_failure || !data ? -2 : -1);
-        if (lbl_hero_status) set_static_ui_label(lbl_hero_status, "Календарь");
-        if (lbl_hero_title) set_static_ui_label(lbl_hero_title, data && !show_failure ? "Загружаю расписание" : "Нет данных календаря");
-        if (lbl_hero_time) lv_label_set_text(lbl_hero_time, data && !show_failure ? "" : ui_text("Проверьте подключение в настройках"));
-        if (lbl_no_events) lv_obj_add_flag(lbl_no_events, LV_OBJ_FLAG_HIDDEN);
-        for (lv_obj_t *label : lbl_events) {
-            if (label) lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
-        }
-        if (now_line) lv_obj_add_flag(now_line, LV_OBJ_FLAG_HIDDEN);
+        const bool failed = show_failure || !data;
+        update_day_context(sel_year, sel_month, sel_day, failed ? -2 : -1);
+        set_hidden(allday_row, true);
+        set_hidden(lbl_past_events, true);
+        set_event_list_top(false);
+        hide_event_rows_from(0);
+        if (failed) show_event_list_message("Нет данных календаря", "Проверьте подключение в настройках");
+        else show_event_list_message("Загружаю расписание", nullptr);
         return;
     }
     ui_calendar_snapshot = *data;
 
-    // Update the schedule title to reflect fetched date
     last_cal_event_count = data->count;
     if (data->year > 0) {
         sel_year  = data->year;
@@ -1573,22 +1701,10 @@ void ui_dashboard_update_ha_calendar(const bridge_cal_data_t *data)
         update_schedule_title(sel_year, sel_month, sel_day);
         update_week_selection();
     }
-    update_day_context(sel_year, sel_month, sel_day, data->count);
-    if (lbl_day_context && data->sources_partial) lv_label_set_text(lbl_day_context, ui_text("Неполное расписание"));
-    else if (lbl_day_context && !data->completeness_known && data->count == 0) lv_label_set_text(lbl_day_context, ui_text("Нет событий в ответе"));
 
-    const int display_count = data->count;
-    while (lbl_events.size() < static_cast<size_t>(display_count)) {
-        lv_obj_t *label = day_label(events_scroll, 0, 0, 580, "", &font_montserrat_16_cyr, COLOR_TEXT);
-        lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
-        lbl_events.push_back(label);
-    }
-    bool selected_today = is_today(sel_year, sel_month, sel_day);
-
-    if (lbl_no_events) lv_obj_add_flag(lbl_no_events, LV_OBJ_FLAG_HIDDEN);
-    if (now_line) lv_obj_add_flag(now_line, LV_OBJ_FLAG_HIDDEN);
-
-    int now_min = 0;
+    const int display_count = std::min<int>(data->count, (int)data->events.size());
+    const bool selected_today = is_today(sel_year, sel_month, sel_day);
+    int now_min = -1;
     if (selected_today) {
         time_t now;
         time(&now);
@@ -1597,156 +1713,100 @@ void ui_dashboard_update_ha_calendar(const bridge_cal_data_t *data)
         now_min = tinfo.tm_hour * 60 + tinfo.tm_min;
     }
 
-    int hero_idx = -1;
-    bool hero_active = false;
-    bool has_all_day = false;
-
-    if (display_count > 0) {
-        if (selected_today) {
-            for (int i = 0; i < display_count; i++) {
-                const bridge_cal_event_t *ev = &data->events[i];
-                if (ev->all_day) {
-                    has_all_day = true;
-                    continue;
-                }
-                int start_min = ev->start_hour * 60 + ev->start_min;
-                int end_min = ev->end_hour * 60 + ev->end_min;
-                if (now_min >= start_min && now_min < end_min) {
-                    hero_idx = i;
-                    hero_active = true;
-                    break;
-                }
-            }
-            if (hero_idx < 0) {
-                for (int i = 0; i < display_count; i++) {
-                    const bridge_cal_event_t *ev = &data->events[i];
-                    if (ev->all_day) continue;
-                    int start_min = ev->start_hour * 60 + ev->start_min;
-                    if (now_min < start_min) {
-                        hero_idx = i;
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (int i = 0; i < display_count; i++) {
-                const bridge_cal_event_t *ev = &data->events[i];
-                if (ev->all_day) {
-                    has_all_day = true;
-                    continue;
-                }
-                hero_idx = i;
-                break;
-            }
-        }
-    }
-
-    if (hero_idx >= 0) {
-        const bridge_cal_event_t *ev = &data->events[hero_idx];
-        char time_buf[96];
-        if (ev->all_day) {
-            snprintf(time_buf, sizeof(time_buf), "%s", ui_text("Весь день"));
-        } else {
-            int start_min = ev->start_hour * 60 + ev->start_min;
-            int end_min = ev->end_hour * 60 + ev->end_min;
-            if (selected_today && hero_active) {
-                snprintf(time_buf, sizeof(time_buf), ui_text("%02d:%02d-%02d:%02d  до %02d:%02d"),
-                         ev->start_hour, ev->start_min,
-                         ev->end_hour, ev->end_min,
-                         ev->end_hour, ev->end_min);
-            } else if (selected_today && start_min > now_min) {
-                int diff = start_min - now_min;
-                if (diff < 60) {
-                    snprintf(time_buf, sizeof(time_buf), ui_text("%02d:%02d-%02d:%02d  через %d мин"),
-                             ev->start_hour, ev->start_min,
-                             ev->end_hour, ev->end_min,
-                             diff);
-                } else {
-                    snprintf(time_buf, sizeof(time_buf), ui_text("%02d:%02d  через %dч %02dм"),
-                             ev->start_hour, ev->start_min,
-                             diff / 60, diff % 60);
-                }
-            } else if (selected_today && end_min <= now_min) {
-                snprintf(time_buf, sizeof(time_buf), ui_text("%02d:%02d-%02d:%02d  день почти свободен"),
-                         ev->start_hour, ev->start_min,
-                         ev->end_hour, ev->end_min);
-            } else {
-                snprintf(time_buf, sizeof(time_buf), "%02d:%02d-%02d:%02d",
-                         ev->start_hour, ev->start_min,
-                         ev->end_hour, ev->end_min);
-            }
-        }
-
-        if (lbl_hero_status) {
-            lv_label_set_text(lbl_hero_status,
-                ev->all_day ? ui_text("Весь день") :
-                (hero_active ? ui_text("Сейчас") : (selected_today ? ui_text("Следующее") : ui_text("Выбранный день"))));
-        }
-        if (lbl_hero_title) {
-            unbind_static_ui_label(lbl_hero_title);
-            lv_label_set_text(lbl_hero_title, ev->summary);
-            lv_obj_set_style_text_color(lbl_hero_title, COLOR_TEXT, 0);
-        }
-        if (lbl_hero_time) {
-            lv_label_set_text(lbl_hero_time, time_buf);
-            lv_obj_set_style_text_color(lbl_hero_time, cal_color(ev->cal_idx), 0);
-        }
-        if (hero_event_card) {
-            lv_obj_set_style_border_width(hero_event_card, 1, 0);
-            lv_obj_set_style_border_color(hero_event_card, COLOR_ACCENT, 0);
-        }
-    } else {
-        if (lbl_hero_status) lv_label_set_text(lbl_hero_status, selected_today ? ui_text("Сегодня") : ui_text("Выбранный день"));
-        if (lbl_hero_title) {
-            const char *message_key = data->sources_partial ? "Список событий неполный" :
-                (!data->completeness_known && display_count == 0) ? "Нет событий в ответе" : has_all_day ?
-                (selected_today ? "На сегодня больше событий нет" : "На эту дату больше событий нет") : "Свободный день";
-            set_static_ui_label(lbl_hero_title, message_key);
-            lv_obj_set_style_text_color(lbl_hero_title, COLOR_TEXT, 0);
-        }
-        if (lbl_hero_time) {
-            lv_label_set_text(lbl_hero_time,
-                data->sources_partial ? ui_text(data->cache_stale?"Данные календаря ожидают обновления":"Расписание может быть неполным") :
-                has_all_day ? ui_text("События на весь день ниже") :
-                (selected_today ? ui_text("Нет событий в расписании") : ui_text("На эту дату нет событий")));
-            lv_obj_set_style_text_color(lbl_hero_time, COLOR_TEXT_DIM, 0);
-        }
-        if (hero_event_card) {
-            lv_obj_set_style_border_width(hero_event_card, 0, 0);
-        }
-    }
-
-    int list_idx = 0;
+    // All-day events become chips above the list; finished events collapse into one line.
+    int all_day = 0, past = 0, last_end = -1;
+    char past_names[160] = "";
     for (int i = 0; i < display_count; i++) {
-        if (i == hero_idx) continue;
-        if (!lbl_events[list_idx]) continue;
-
-        const bridge_cal_event_t *ev = &data->events[i];
-        char buf[96];
-        if (ev->all_day) {
-            snprintf(buf, sizeof(buf), ui_text("Весь день  %s"), ev->summary);
-        } else {
-            snprintf(buf, sizeof(buf), "%02d:%02d  %s", ev->start_hour, ev->start_min, ev->summary);
+        const bridge_cal_event_t &ev = data->events[i];
+        if (ev.all_day) {
+            if (all_day < DAY_ALLDAY_CHIPS && allday_chips[all_day]) {
+                char chip[96], suffix[12] = "";
+                if (all_day == DAY_ALLDAY_CHIPS - 1) {
+                    int rest = 0;
+                    for (int j = i + 1; j < display_count; j++) rest += data->events[j].all_day ? 1 : 0;
+                    if (rest > 0) snprintf(suffix, sizeof(suffix), " +%d", rest);
+                }
+                copy_chip_text(chip, sizeof(chip), ev.summary, suffix);
+                set_label_if_changed(allday_chips[all_day], chip);
+                set_hidden(allday_chips[all_day], false);
+            }
+            all_day++;
+            continue;
         }
+        const int end = event_end_minute(ev);
+        if (selected_today && end <= now_min) {
+            if (past > 0) strncat(past_names, ", ", sizeof(past_names) - strlen(past_names) - 1);
+            strncat(past_names, ev.summary, sizeof(past_names) - strlen(past_names) - 1);
+            past++;
+            continue;
+        }
+        if (end > last_end) last_end = end;
+    }
+    for (int i = all_day; i < DAY_ALLDAY_CHIPS; i++) set_hidden(allday_chips[i], true);
+    set_hidden(allday_row, all_day == 0);
+    set_event_list_top(all_day > 0);
 
-        lv_label_set_text(lbl_events[list_idx], buf);
-        lv_obj_set_style_text_color(lbl_events[list_idx],
-            ev->all_day ? COLOR_TEXT_DIM : cal_color(ev->cal_idx), 0);
-        lv_obj_set_style_bg_opa(lbl_events[list_idx], LV_OPA_TRANSP, 0);
-        lv_obj_clear_flag(lbl_events[list_idx], LV_OBJ_FLAG_HIDDEN);
-        list_idx++;
+    if (lbl_past_events) {
+        if (past > 0) {
+            char text[200];
+            snprintf(text, sizeof(text), ui_text("Прошли %d: %s"), past, past_names);
+            set_label_if_changed(lbl_past_events, text);
+        }
+        set_hidden(lbl_past_events, past == 0);
     }
 
-    for (size_t i = list_idx; i < lbl_events.size(); i++) {
-        if (lbl_events[i]) {
-            lv_label_set_text(lbl_events[i], "");
-            lv_obj_add_flag(lbl_events[i], LV_OBJ_FLAG_HIDDEN);
-        }
+    update_day_context(sel_year, sel_month, sel_day, data->count);
+    if (lbl_day_context && data->sources_partial) {
+        lv_label_set_text(lbl_day_context, ui_text("Неполное расписание"));
+    } else if (lbl_day_context && !data->completeness_known && data->count == 0) {
+        lv_label_set_text(lbl_day_context, ui_text("Нет событий в ответе"));
+    } else if (lbl_day_context && selected_today && last_end > 0 && last_end < 24 * 60) {
+        char context[96], free_after[48];
+        snprintf(free_after, sizeof(free_after), ui_text("свободно после %02d:%02d"), last_end / 60, last_end % 60);
+        snprintf(context, sizeof(context), "%d %s · %s", data->count, event_count_word(data->count), free_after);
+        lv_label_set_text(lbl_day_context, context);
     }
 
-    if (list_idx == 0 && lbl_no_events) {
-        set_static_ui_label(lbl_no_events, data->sources_partial || !data->completeness_known ? "Нет событий в ответе" : hero_idx >= 0 ? "Больше событий нет" : "Нет событий");
-        lv_obj_clear_flag(lbl_no_events, LV_OBJ_FLAG_HIDDEN);
+    size_t row = 0;
+    bool next_marked = false;
+    for (int i = 0; i < display_count; i++) {
+        const bridge_cal_event_t &ev = data->events[i];
+        if (ev.all_day) continue;
+        const int start = ev.start_hour * 60 + ev.start_min;
+        const int end = event_end_minute(ev);
+        if (selected_today && end <= now_min) continue;
+        if (row >= event_rows.size()) event_rows.push_back(create_event_row());
+
+        char status[64] = "";
+        int kind = 0;
+        if (selected_today && start <= now_min) {
+            kind = 1;
+            const int left = end - now_min;
+            if (left < 60) snprintf(status, sizeof(status), ui_text("идёт · ещё %d мин"), left);
+            else snprintf(status, sizeof(status), ui_text("идёт · до %02d:%02d"), (end / 60) % 24, end % 60);
+        } else if (selected_today && !next_marked) {
+            kind = 2;
+            next_marked = true;
+            const int diff = start - now_min;
+            if (diff < 60) snprintf(status, sizeof(status), ui_text("через %d мин"), diff);
+            else snprintf(status, sizeof(status), ui_text("через %d ч %02d мин"), diff / 60, diff % 60);
+        }
+        apply_event_row(event_rows[row], ev, kind, status);
+        row++;
+    }
+    hide_event_rows_from(row);
+
+    if (row > 0) {
+        set_hidden(lbl_no_events, true);
+    } else if (data->sources_partial) {
+        show_event_list_message("Список событий неполный",
+                                data->cache_stale ? "Данные календаря ожидают обновления" : "Расписание может быть неполным");
+    } else if (!data->completeness_known && display_count == 0) {
+        show_event_list_message("Нет событий в ответе", nullptr);
+    } else if (past > 0 || all_day > 0) {
+        show_event_list_message(selected_today ? "На сегодня больше событий нет" : "На эту дату больше событий нет", nullptr);
+    } else {
+        show_event_list_message(selected_today ? "Нет событий в расписании" : "На эту дату нет событий", nullptr);
     }
 }
 
@@ -1843,23 +1903,30 @@ void ui_dashboard_update_time(void)
     struct tm tinfo;
     localtime_r(&now, &tinfo);
 
-    // Update top bar clock
-    if (lbl_datetime) {
-        char buf[64];
-        unbind_static_ui_label(lbl_datetime);
+    // Header clock: time in the large font, weekday and date beside it.
+    if (lbl_clock && tinfo.tm_year > 100) {
+        char buf[16];
         if (ui_has_preferences && ui_preferences.clock_12h) {
             int hour = tinfo.tm_hour % 12;
             if (!hour) hour = 12;
-            snprintf(buf, sizeof(buf), "%s, %d %s %d  %d:%02d %s",
-                     weekday_name(tinfo.tm_wday), tinfo.tm_mday, ui_month_name(tinfo.tm_mon),
-                     tinfo.tm_year + 1900, hour, tinfo.tm_min,
-                     tinfo.tm_hour >= 12 ? "PM" : "AM");
+            snprintf(buf, sizeof(buf), "%d:%02d", hour, tinfo.tm_min);
         } else {
-            snprintf(buf, sizeof(buf), "%s, %d %s %d  %02d:%02d",
-                     weekday_name(tinfo.tm_wday), tinfo.tm_mday, ui_month_name(tinfo.tm_mon),
-                     tinfo.tm_year + 1900, tinfo.tm_hour, tinfo.tm_min);
+            snprintf(buf, sizeof(buf), "%02d:%02d", tinfo.tm_hour, tinfo.tm_min);
         }
-        lv_label_set_text(lbl_datetime, buf);
+        set_label_if_changed(lbl_clock, buf);
+    }
+    if (lbl_date_weekday && tinfo.tm_year > 100) {
+        char buf[48];
+        if (ui_has_preferences && ui_preferences.clock_12h)
+            snprintf(buf, sizeof(buf), "%s · %s", ui_day_name_full((tinfo.tm_wday + 6) % 7), tinfo.tm_hour >= 12 ? "PM" : "AM");
+        else snprintf(buf, sizeof(buf), "%s", ui_day_name_full((tinfo.tm_wday + 6) % 7));
+        set_label_if_changed(lbl_date_weekday, buf);
+    }
+    if (lbl_datetime && tinfo.tm_year > 100) {
+        char buf[40];
+        unbind_static_ui_label(lbl_datetime);
+        ui_format_day_month(buf, sizeof(buf), tinfo.tm_mon, tinfo.tm_mday);
+        set_label_if_changed(lbl_datetime, buf);
     }
 
     if (ui_has_preferences) {
@@ -3434,11 +3501,6 @@ void ui_dashboard_apply_preferences(const web_preferences_t *prefs)
     ui_has_preferences = true;
     refresh_static_ui_labels();
     set_calendar_day_names();
-    if (lbl_topbar_temp) {
-        char city[96];
-        snprintf(city, sizeof(city), "%s · %s", prefs->name, prefs->city);
-        lv_label_set_text(lbl_topbar_temp, city);
-    }
     refresh_settings();
     if (page1_schedule_panel) {
         if (prefs->visible_calendar) lv_obj_clear_flag(page1_schedule_panel, LV_OBJ_FLAG_HIDDEN);
@@ -3449,6 +3511,18 @@ void ui_dashboard_apply_preferences(const web_preferences_t *prefs)
     for (int i = 0; i < 3; ++i) if (day_cards[i]) {
         if (visible[i]) lv_obj_clear_flag(day_cards[i], LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(day_cards[i], LV_OBJ_FLAG_HIDDEN);
+    }
+    // Stack the visible right-column cards (transport, weather, air) without gaps.
+    lv_obj_t *stack[] = {day_transport_card, day_weather_card, day_air_card};
+    const bool stack_visible[] = {prefs->visible_transport, prefs->visible_weather, prefs->visible_home};
+    int stack_y = 0;
+    for (int i = 0; i < 3; ++i) if (stack[i] && stack_visible[i]) {
+        lv_obj_set_pos(stack[i], 0, stack_y);
+        stack_y += lv_obj_get_style_height(stack[i], 0) + 12;
+    }
+    if (lbl_day_city) {
+        if (prefs->visible_weather) lv_obj_clear_flag(lbl_day_city, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(lbl_day_city, LV_OBJ_FLAG_HIDDEN);
     }
     if (page1_overview_panel) {
         bool show = prefs->visible_weather || prefs->visible_transport || prefs->visible_home;
@@ -3519,9 +3593,17 @@ void ui_dashboard_reset_preferences(void)
     memset(&ui_preferences, 0, sizeof(ui_preferences));
     ui_last_touch = esp_timer_get_time() / 1000000;
     wake_override_until = 0;
-    if (lbl_topbar_temp) lv_label_set_text(lbl_topbar_temp, WEATHER_CITY);
+    if (lbl_topbar_temp) lv_label_set_text(lbl_topbar_temp, "--");
     if (weather_canvas) lv_obj_clear_flag(weather_canvas, LV_OBJ_FLAG_HIDDEN);
-    for (lv_obj_t *card : {day_weather_card, day_transport_card, day_air_card}) if (card) lv_obj_clear_flag(card, LV_OBJ_FLAG_HIDDEN);
+    if (lbl_day_city) lv_obj_clear_flag(lbl_day_city, LV_OBJ_FLAG_HIDDEN);
+    {
+        int stack_y = 0;
+        for (lv_obj_t *card : {day_transport_card, day_weather_card, day_air_card}) if (card) {
+            lv_obj_clear_flag(card, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_pos(card, 0, stack_y);
+            stack_y += lv_obj_get_style_height(card, 0) + 12;
+        }
+    }
     refresh_settings();
     if (page1_schedule_panel) lv_obj_clear_flag(page1_schedule_panel, LV_OBJ_FLAG_HIDDEN);
     if (page1_overview_panel) lv_obj_clear_flag(page1_overview_panel, LV_OBJ_FLAG_HIDDEN);
