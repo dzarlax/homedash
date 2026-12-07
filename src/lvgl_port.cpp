@@ -229,7 +229,10 @@ bool lvgl_port_notify_rgb_vsync(void)
 {
     BaseType_t need_yield = pdFALSE;
 #if LVGL_PORT_AVOID_TEAR_ENABLE
-    xTaskNotifyFromISR(lvgl_task_handle, ULONG_MAX, eNoAction, &need_yield);
+    // Scan-out starts in esp_lcd_panel_init(), before the LVGL task exists.
+    TaskHandle_t task = lvgl_task_handle;
+    if (!task) return false;
+    xTaskNotifyFromISR(task, ULONG_MAX, eNoAction, &need_yield);
 #endif
     return (need_yield == pdTRUE);
 }

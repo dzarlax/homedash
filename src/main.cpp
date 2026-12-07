@@ -1,3 +1,4 @@
+#include "heap_diagnostics.h"
 #include "brightness_runtime.h"
 #include <stdio.h>
 #include <time.h>
@@ -279,7 +280,10 @@ static void halt_if_settings_fail_closed(void)
 struct VoiceNetworkGuard {
     bool enabled;
     VoiceNetworkGuard(const web_network_update_t &u, const device_config_t &c) : enabled(voice_pair_policy::network_changed(u, c)) {
-        if (enabled) voice_push_priority(VOICE_PRIORITY_NETWORK_UPDATE,true);
+        if (enabled) {
+            voice_push_primary_dashboard_result(false);
+            voice_push_priority(VOICE_PRIORITY_NETWORK_UPDATE,true);
+        }
     }
     ~VoiceNetworkGuard() { if (enabled) voice_push_priority(VOICE_PRIORITY_NETWORK_UPDATE,false); }
 };
@@ -356,6 +360,7 @@ static void finalize_network_handoff(const device_config_t *candidate, bool wifi
                                      bool clear_journal = true)
 {
     if (!candidate) return;
+    voice_push_primary_dashboard_result(false);
     if (wifi_trial) wifi_confirm_trial();
     s_runtime_config = *candidate;
     bridge_init(candidate->bridge_url, candidate->bridge_key);
@@ -433,6 +438,9 @@ static void complete_recovery_request(const network_request_t *request)
 
 void request_calendar_date(int year, int month, int day)
 {
+    // The selection itself never drops; the queue entry only wakes the network
+    // task early, so losing it to a full queue costs at most one loop tick.
+    bridge_calendar_select(year, month, day);
     network_request_t req = { REQUEST_CALENDAR, year, month, day, {} };
     if (s_request_queue) xQueueSend(s_request_queue, &req, 0);
 }
@@ -633,7 +641,6 @@ static void network_task(void *param)
     bool app_validated = false;
     for (;;) {
         halt_if_settings_fail_closed();
-        voice_push_poll_start();
         voice_pair::EntropyReady pair_ready{wifi_is_connected(),wifi_pairing_time_is_valid()};
         if(!s_clear_boot_checked && pair_ready.wifi_connected && pair_ready.time_valid) {
             auto *boot=new(std::nothrow) voice_pair_store::State{};
@@ -677,7 +684,7 @@ static void network_task(void *param)
         network_request_t req = {};
         while (xQueueReceive(s_request_queue, &req, 0) == pdTRUE) {
             if (req.kind == REQUEST_RECOVERY_CONFIG) complete_recovery_request(&req);
-            else if (req.kind == REQUEST_CALENDAR) bridge_fetch_calendar(req.year, req.month, req.day);
+            else if (req.kind == REQUEST_CALENDAR) bridge_refresh_calendar_if_due();
             else if (req.kind == REQUEST_TOGGLE) bridge_toggle_light(req.entity);
             else if (req.kind == REQUEST_CLIMATE) { if (req.action_id) action_run_request(req); else bridge_climate_action(req.entity, req.action, req.temperature, req.mode); }
             else if (req.kind == REQUEST_RECOVERY) recovery_ap_start();
@@ -690,8 +697,11 @@ static void network_task(void *param)
         // Bootstrap identity and preferences before requesting profile-scoped data.
         if (sync_elapsed >= 10000 && wifi_is_connected()) {
             web_sync_response_t sync_response = {};
-            if (web_sync_poll(cfg.bridge_url, cfg.bridge_key, FW_VERSION,
-                              s_boot_id, &sync_response)) {
+            bool sync_ok = web_sync_poll(cfg.bridge_url, cfg.bridge_key, FW_VERSION,
+                                         s_boot_id, &sync_response);
+            if (!sync_ok) voice_push_primary_sync_result(false);
+            if (sync_ok) {
+                const bool network_changed_by_sync = voice_pair_policy::network_changed(sync_response.network, cfg);
                 if(sync_response.has_voice_clear&&!s_has_pending_clear&&voice_pair_runtime::verify_clear_command(sync_response.voice_clear,pair_ready)) {
                     s_pending_clear=sync_response.voice_clear;s_has_pending_clear=true;s_pair_signals.cancel();s_pair_session.cancel();pair_hide();voice_push_request_stop();
                 }
@@ -750,13 +760,16 @@ static void network_task(void *param)
                     if (web_settings_store_load(&live)) { wifi_set_timezone(live.posix_timezone); photo_frame_confirm_timezone(live.timezone, live.posix_timezone); }
                 }
                 }
+                // Verified clear and network changes take priority over reconnect.
+                voice_push_primary_sync_result(!network_changed_by_sync);
             }
             sync_elapsed = 0;
         }
 
         // Bridge polling
         if (bridge_elapsed >= BRIDGE_UPDATE_INTERVAL_MS) {
-            bridge_fetch_and_update();
+            // A cached OK string cannot establish the outcome of this request.
+            voice_push_primary_dashboard_result(bridge_fetch_and_update());
             bridge_elapsed = 0;
 
             // Mark app as valid after first successful bridge fetch (rollback protection)
@@ -785,10 +798,14 @@ static void network_task(void *param)
             ota_elapsed = 0;
         }
 
+        // Give initial sync, dashboard, calendar and scheduled OTA first use of TLS.
+        voice_push_poll_start();
+        log_stack_snapshot("network_cycle");
+
         TickType_t started = xTaskGetTickCount();
         if (xQueueReceive(s_request_queue, &req, pdMS_TO_TICKS(s_action_executor.wait_ms((s_pair_start_waiting||s_has_pending_clear||s_pair_code_visible.load())?1000:TICK_MS))) == pdTRUE) {
             if (req.kind == REQUEST_RECOVERY_CONFIG) complete_recovery_request(&req);
-            else if (req.kind == REQUEST_CALENDAR) bridge_fetch_calendar(req.year, req.month, req.day);
+            else if (req.kind == REQUEST_CALENDAR) bridge_refresh_calendar_if_due();
             else if (req.kind == REQUEST_TOGGLE) bridge_toggle_light(req.entity);
             else if (req.kind == REQUEST_CLIMATE) { if (req.action_id) action_run_request(req); else bridge_climate_action(req.entity, req.action, req.temperature, req.mode); }
             else if (req.kind == REQUEST_RECOVERY) recovery_ap_start();
@@ -800,6 +817,42 @@ static void network_task(void *param)
         ota_elapsed += elapsed;
         sync_elapsed += elapsed;
     }
+}
+
+// The RGB/GDMA interrupts are allocated on the core that creates the panel.
+// Create it on the LVGL core so bounce-buffer refills do not compete with the
+// Wi-Fi/lwIP/TLS work and critical sections that run on core 0.
+struct panel_init_job_t {
+    SemaphoreHandle_t done;
+    esp_lcd_panel_handle_t panel;
+};
+
+static void panel_init_task(void *arg)
+{
+    auto *job = static_cast<panel_init_job_t *>(arg);
+    job->panel = waveshare_esp32_s3_rgb_lcd_init();
+    xSemaphoreGive(job->done);
+    vTaskDelete(NULL);
+}
+
+static esp_lcd_panel_handle_t rgb_lcd_init_on_lvgl_core(void)
+{
+    StaticSemaphore_t done_storage;
+    panel_init_job_t job = { xSemaphoreCreateBinaryStatic(&done_storage), NULL };
+    const BaseType_t core = LVGL_PORT_TASK_CORE < 0 ? tskNO_AFFINITY : LVGL_PORT_TASK_CORE;
+    if (xTaskCreatePinnedToCore(panel_init_task, "panel_init", 6144, &job,
+                                configMAX_PRIORITIES - 2, NULL, core) != pdPASS) {
+        ESP_LOGW(TAG, "Panel init task unavailable; initializing on the current core");
+        return waveshare_esp32_s3_rgb_lcd_init();
+    }
+    // A hang here would never reach the first Bridge fetch that marks this image
+    // valid; restarting lets the bootloader roll back a pending OTA image.
+    if (xSemaphoreTake(job.done, pdMS_TO_TICKS(10000)) != pdTRUE) {
+        ESP_LOGE(TAG, "Panel init timed out; restarting");
+        esp_restart();
+    }
+    vSemaphoreDelete(job.done);
+    return job.panel;
 }
 
 extern "C" void app_main(void)
@@ -819,7 +872,7 @@ extern "C" void app_main(void)
 
     // 1. Hardware init
     tp_handle = touch_gt911_init();
-    panel_handle = waveshare_esp32_s3_rgb_lcd_init();
+    panel_handle = rgb_lcd_init_on_lvgl_core();
     wavesahre_rgb_lcd_bl_on();
     // Failure leaves brightness unavailable; display operation continues.
     if (!brightness_runtime_start()) ESP_LOGW(TAG, "Brightness restore worker unavailable");

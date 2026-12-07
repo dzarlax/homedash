@@ -6,6 +6,10 @@ void voice_push_start();
 // Call on the network task without the LVGL lock; serialize pairing store access.
 #ifndef SIMULATOR
 void voice_push_poll_start();
+// Report actual primary request outcomes, never cached data availability.
+// A resource suspension requires a new successful sync before retrying WSS.
+void voice_push_primary_sync_result(bool healthy);
+void voice_push_primary_dashboard_result(bool healthy);
 #endif
 // Do not call while holding LVGL lock. Completion means client destroyed and bearer wiped.
 void voice_push_request_stop();

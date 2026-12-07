@@ -8,5 +8,5 @@ ${CC:-cc} -std=c11 -Wno-deprecated-declarations -fsanitize=address,undefined -I"
 ${CXX:-c++} -std=c++17 -Wall -Wextra -fsanitize=address,undefined -pthread \
  -I"$here/include" -I"$root/sim/ota_test/include" \
  -I"$root/sim/esp_stubs" -I"$root/src" "$here/test.cpp" "$root/src/web_sync.cpp" \
- "$root/src/web_settings.cpp" "$tmp/cJSON.o" -o "$tmp/test"
+ "$root/src/web_settings.cpp" "$root/src/web_sync_clear.cpp" "$tmp/cJSON.o" -o "$tmp/test"
 "$tmp/test"

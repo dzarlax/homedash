@@ -8,6 +8,9 @@
 #include <string>
 #include "cJSON.h"
 #include "web_sync.h"
+#include "voice_pair_runtime.h"
+// Signed-clear parsing has its own protocol fixture; this sync fixture fails closed.
+namespace voice_pair_runtime { bool parse_clear(const char *, size_t, voice_pair::Clear &) { return false; } }
 #include "web_identity.h"
 #include "web_settings_store.h"
 #include "esp_netif.h"

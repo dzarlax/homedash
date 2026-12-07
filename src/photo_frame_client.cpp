@@ -1,5 +1,8 @@
+#include "heap_diagnostics.h"
 #include "photo_frame_client.h"
 #include "cJSON.h"
+#include "esp_heap_caps.h"
+#include <memory>
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_timer.h"
@@ -135,6 +138,7 @@ bool text(cJSON *root, const char *name, char *out, size_t cap) {
 photo_result photo_fetch_manifest(const char *base, const char *key,
                                   photo_manifest *out, photo_cancel_fn cancel,
                                   void *arg, photo_diagnostic *diagnostic) {
+  HeapDiagnosticPhase http_phase(MemoryPhase::PhotoHttp);
   if (diagnostic) *diagnostic = {};
   char url[256];
   if (snprintf(url, sizeof(url), "%s/api/photo-frame/v1/manifest", base) >=
@@ -157,7 +161,12 @@ photo_result photo_fetch_manifest(const char *base, const char *key,
   int64_t length = esp_http_client_get_content_length(r.client);
   if (length < 1 || length > 8192)
     return PHOTO_FAILED;
-  static char body[8193];
+  r.diagnostic.stage = "memory";
+  std::unique_ptr<char, decltype(&heap_caps_free)> body(
+      static_cast<char *>(heap_caps_malloc(static_cast<size_t>(length) + 1,
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+      heap_caps_free);
+  if (!body) return PHOTO_FAILED;
   r.diagnostic.stage = "read";
   size_t used = 0;
   while (used < (size_t)length) {
@@ -169,7 +178,7 @@ photo_result photo_fetch_manifest(const char *base, const char *key,
       remaining_ms = 1;
     esp_http_client_set_timeout_ms(r.client,
                                    remaining_ms < 2000 ? remaining_ms : 2000);
-    int n = esp_http_client_read(r.client, body + used, (int)(length - used));
+    int n = esp_http_client_read(r.client, body.get() + used, (int)(length - used));
     if (n == -ESP_ERR_HTTP_EAGAIN)
       continue;
     if (n <= 0) {
@@ -180,18 +189,30 @@ photo_result photo_fetch_manifest(const char *base, const char *key,
     used += n;
     r.diagnostic.received = used;
   }
-  body[used] = '\0';
+  body.get()[used] = '\0';
   if (r.check(cancel, arg) != PHOTO_OK)
     return r.check(cancel, arg);
   r.diagnostic.stage = "complete";
   if (!esp_http_client_is_complete_data_received(r.client))
     return PHOTO_FAILED;
   r.diagnostic.stage = "JSON";
-  cJSON *root = cJSON_ParseWithLength(body, used);
+  HeapDiagnosticPhase json_phase(MemoryPhase::PhotoJson);
+  cJSON *root = cJSON_ParseWithLength(body.get(), used);
+  json_phase.parsed(root != nullptr);
   if (!root)
     return PHOTO_FAILED;
   r.diagnostic.stage = "schema";
-  photo_manifest m = {};
+  r.diagnostic.stage = "memory";
+  std::unique_ptr<photo_manifest, decltype(&heap_caps_free)> m(
+      static_cast<photo_manifest *>(heap_caps_malloc(
+          sizeof(photo_manifest), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+      heap_caps_free);
+  if (!m) {
+    cJSON_Delete(root);
+    return PHOTO_FAILED;
+  }
+  *m = {};
+  r.diagnostic.stage = "schema";
   int v, w, h, bytes;
   char format[16];
   bool ok = cJSON_IsObject(root) && unique_object_keys(root) && number(root, "version", 1, 1, &v) &&
@@ -199,48 +220,49 @@ photo_result photo_fetch_manifest(const char *base, const char *key,
             number(root, "height", 600, 600, &h) &&
             number(root, "frame_bytes", PHOTO_FRAME_BYTES, PHOTO_FRAME_BYTES,
                    &bytes) &&
-            number(root, "idle_after_s", 30, 3600, &m.idle) &&
-            number(root, "slide_interval_s", 15, 3600, &m.interval) &&
-            number(root, "max_stale_s", 60, 3600, &m.stale) &&
+            number(root, "idle_after_s", 30, 3600, &m->idle) &&
+            number(root, "slide_interval_s", 15, 3600, &m->interval) &&
+            number(root, "max_stale_s", 60, 3600, &m->stale) &&
             text(root, "pixel_format", format, sizeof(format)) &&
             !strcmp(format, "rgb565le") &&
-            text(root, "state", m.state, sizeof(m.state)) &&
-            text(root, "generation", m.generation, sizeof(m.generation));
-  m.overlay_context_version = 1;
+            text(root, "state", m->state, sizeof(m->state)) &&
+            text(root, "generation", m->generation, sizeof(m->generation));
+  m->overlay_context_version = 1;
   cJSON *overlay_version = cJSON_GetObjectItemCaseSensitive(root, "overlay_context_version");
-  if (overlay_version && !number(root, "overlay_context_version", 1, 2, &m.overlay_context_version)) ok = false;
+  if (overlay_version && !number(root, "overlay_context_version", 1, 2, &m->overlay_context_version)) ok = false;
   cJSON *scene_version = cJSON_GetObjectItemCaseSensitive(root, "scene_context_version");
-  if (scene_version && !number(root, "scene_context_version", 1, 2147483647, &m.scene_context_version)) ok = false;
+  if (scene_version && !number(root, "scene_context_version", 1, 2147483647, &m->scene_context_version)) ok = false;
   cJSON *frames = cJSON_GetObjectItemCaseSensitive(root, "frames");
   if (!cJSON_IsArray(frames))
     ok = false;
   else {
-    m.count = cJSON_GetArraySize(frames);
-    if (m.count > 8)
+    m->count = cJSON_GetArraySize(frames);
+    if (m->count > 8)
       ok = false;
-    for (int i = 0; ok && i < m.count; i++) {
+    for (int i = 0; ok && i < m->count; i++) {
       cJSON *f = cJSON_GetArrayItem(frames, i);
-      ok = text(f, "id", m.frames[i].id, sizeof(m.frames[i].id)) &&
-           hex64(m.frames[i].id) &&
-           text(f, "sha256", m.frames[i].sha256, sizeof(m.frames[i].sha256)) &&
-           hex64(m.frames[i].sha256);
+      ok = text(f, "id", m->frames[i].id, sizeof(m->frames[i].id)) &&
+           hex64(m->frames[i].id) &&
+           text(f, "sha256", m->frames[i].sha256, sizeof(m->frames[i].sha256)) &&
+           hex64(m->frames[i].sha256);
     }
   }
-  bool ready = !strcmp(m.state, "ready");
-  if ((!ready && strcmp(m.state, "disabled") && strcmp(m.state, "empty") &&
-       strcmp(m.state, "warming") && strcmp(m.state, "unavailable")) ||
-      (ready ? m.count == 0 : m.count != 0))
+  bool ready = !strcmp(m->state, "ready");
+  if ((!ready && strcmp(m->state, "disabled") && strcmp(m->state, "empty") &&
+       strcmp(m->state, "warming") && strcmp(m->state, "unavailable")) ||
+      (ready ? m->count == 0 : m->count != 0))
     ok = false;
   cJSON_Delete(root);
   if (!ok)
     return PHOTO_FAILED;
   r.diagnostic.stage = "ok";
-  *out = m;
+  *out = *m;
   return PHOTO_OK;
 }
 static photo_result fetch_image(const char *base, const char *key,
                                 const photo_frame_entry *entry, uint8_t *buffer, size_t bytes, const char *route, int version,
                                 photo_cancel_fn cancel, void *arg, photo_diagnostic *diagnostic) {
+  HeapDiagnosticPhase http_phase(MemoryPhase::PhotoHttp);
   if (diagnostic) *diagnostic = {};
   if (!hex64(entry->id) || !hex64(entry->sha256))
     return PHOTO_FAILED;
@@ -329,6 +351,7 @@ photo_result photo_fetch_overlay(const char *base, const char *key, const photo_
 
 photo_result photo_fetch_context(const char *base, const char *key, photo_context *out,
                                  photo_cancel_fn cancel, void *arg, photo_diagnostic *diagnostic, int requested_version, const char *frame_id) {
+  HeapDiagnosticPhase http_phase(MemoryPhase::PhotoHttp);
   if (diagnostic) *diagnostic = {};
   char url[256];
   if (!out || (requested_version != 1 && requested_version != 2 && requested_version != 3) || (requested_version == 2 && !hex64(frame_id))) return PHOTO_FAILED;
@@ -341,22 +364,41 @@ photo_result photo_fetch_context(const char *base, const char *key, photo_contex
   if (status == 404) return PHOTO_NOT_FOUND;
   int64_t length = esp_http_client_get_content_length(r.client);
   if (status != 200 || esp_http_client_is_chunked_response(r.client) || length < 1 || length > 4096) return PHOTO_FAILED;
-  char body[4097]; size_t used = 0;
+  r.diagnostic.stage = "memory";
+  std::unique_ptr<char, decltype(&heap_caps_free)> body(
+      static_cast<char *>(heap_caps_malloc(static_cast<size_t>(length) + 1,
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+      heap_caps_free);
+  if (!body) return PHOTO_FAILED;
+  r.diagnostic.stage = "read";
+  size_t used = 0;
   while (used < (size_t)length) {
     photo_result check = r.check(cancel, arg); if (check != PHOTO_OK) return check;
     int remaining_ms = (int)((r.deadline - esp_timer_get_time()) / 1000);
     esp_http_client_set_timeout_ms(r.client, remaining_ms < 2000 ? (remaining_ms > 0 ? remaining_ms : 1) : 2000);
-    int n = esp_http_client_read(r.client, body + used, (int)(length - used));
+    int n = esp_http_client_read(r.client, body.get() + used, (int)(length - used));
     if (n == -ESP_ERR_HTTP_EAGAIN) continue;
-    if (n <= 0) return PHOTO_FAILED;
+    if (n <= 0) {
+      r.diagnostic.stage = n == 0 ? "EOF" : "read";
+      r.diagnostic.transport_error = n;
+      r.diagnostic.received = used;
+      return PHOTO_FAILED;
+    }
     used += n;
+    r.diagnostic.received = used;
   }
-  if (r.check(cancel, arg) != PHOTO_OK) return r.check(cancel, arg);
+  photo_result checked = r.check(cancel, arg);
+  if (checked != PHOTO_OK) return checked;
+  r.diagnostic.stage = "complete";
   if (!esp_http_client_is_complete_data_received(r.client)) return PHOTO_FAILED;
-  body[used] = 0;
+  body.get()[used] = 0;
+  r.diagnostic.stage = "JSON";
   const char *end = nullptr;
-  cJSON *root = cJSON_ParseWithLengthOpts(body, used + 1, &end, true);
+  HeapDiagnosticPhase json_phase(MemoryPhase::PhotoJson);
+  cJSON *root = cJSON_ParseWithLengthOpts(body.get(), used + 1, &end, true);
+  json_phase.parsed(root != nullptr);
   if (!root) return PHOTO_FAILED;
+  r.diagnostic.stage = "schema";
   photo_context c = {}; int version = 0;
   auto epoch_value = [](cJSON *obj, const char *key, int64_t *value) {
     cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
@@ -401,5 +443,7 @@ photo_result photo_fetch_context(const char *base, const char *key, photo_contex
     if (total + largest > (requested_version == 3 ? 768u : 512u) * 1024u || (requested_version == 2 && (has_clock != c.backdrop || (has_clock && !c.clock_enabled)))) ok = false;
   }
   cJSON_Delete(root); if (!ok) return PHOTO_FAILED;
-  *out = c; return PHOTO_OK;
+  *out = c;
+  r.diagnostic.stage = "ok";
+  return PHOTO_OK;
 }

@@ -6,6 +6,8 @@
 #include <strings.h>
 #include <stdlib.h>
 #include <cmath>
+#include <atomic>
+#include <new>
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "heap_diagnostics.h"
@@ -20,13 +22,38 @@ static const char *TAG = "bridge";
 
 static char s_bridge_url[128] = {};
 static char s_bridge_key[64] = {};
-static SemaphoreHandle_t s_data_mutex = NULL;
+static std::atomic<SemaphoreHandle_t> s_data_mutex{nullptr};
+static std::atomic<bridge_data_t *> s_data{nullptr};
+static std::atomic_flag s_init_lock = ATOMIC_FLAG_INIT;
+static std::atomic<bool> s_initialized{false};
+static int64_t s_next_init_attempt_us = 0;
+
+// The mutex and cache are never destroyed. Serialize their creation so callers
+// on different tasks cannot publish competing instances or observe partial state.
+static bool ensure_bridge_storage()
+{
+    if (!s_initialized.load(std::memory_order_acquire)) return false;
+    if (s_data_mutex.load(std::memory_order_acquire) && s_data.load(std::memory_order_acquire)) return true;
+    if (s_init_lock.test_and_set(std::memory_order_acquire)) return false;
+    const int64_t now = esp_timer_get_time();
+    if ((!s_data_mutex || !s_data) && now >= s_next_init_attempt_us) {
+        if (!s_data_mutex) s_data_mutex = xSemaphoreCreateMutex();
+        if (s_data_mutex && !s_data) {
+            void *storage = heap_caps_malloc(sizeof(bridge_data_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (storage) s_data = new (storage) bridge_data_t{};
+        }
+        if (!s_data_mutex || !s_data) s_next_init_attempt_us = now + 30000000;
+    }
+    s_init_lock.clear(std::memory_order_release);
+    return true;
+}
 
 void bridge_init(const char *url, const char *api_key)
 {
     strncpy(s_bridge_url, url, sizeof(s_bridge_url) - 1);
     strncpy(s_bridge_key, api_key, sizeof(s_bridge_key) - 1);
-    if (!s_data_mutex) s_data_mutex = xSemaphoreCreateMutex();
+    s_initialized.store(true, std::memory_order_release);
+    ensure_bridge_storage();
 }
 
 const char *bridge_get_url(void) { return s_bridge_url; }
@@ -51,9 +78,11 @@ static void utf8_strncpy(char *dst, const char *src, size_t dst_size)
     dst[i] = '\0';
 }
 
-static bridge_data_t s_data = {};
 static bridge_cal_data_t s_cal_data = {};
 static calendar_refresh_t s_calendar_refresh;
+// Latest date chosen in the UI (packed YYYYMMDD). Written by the LVGL task,
+// read by the network task; a single word, so no queue slot can be lost.
+static std::atomic<int32_t> s_calendar_selected{0};
 static char s_last_error[64] = "Waiting...";
 
 typedef struct {
@@ -117,6 +146,11 @@ static bool http_get(const char *url, http_buf_t *buf, char *err_out, size_t err
     config.crt_bundle_attach = esp_crt_bundle_attach;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) {
+        if (err_out) snprintf(err_out, err_out_size, "client OOM");
+        free(buf->data); buf->data = nullptr; buf->len = buf->cap = 0;
+        return false;
+    }
     esp_http_client_set_header(client, "X-API-Key", s_bridge_key);
     if (web_identity_set_http_header(client) != ESP_OK) {
         esp_http_client_cleanup(client);
@@ -124,6 +158,7 @@ static bool http_get(const char *url, http_buf_t *buf, char *err_out, size_t err
         buf->data = NULL;
         return false;
     }
+    HeapDiagnosticPhase http_phase(MemoryPhase::PrimaryHttp);
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
     if (err != ESP_OK) {
@@ -138,6 +173,7 @@ static bool http_get(const char *url, http_buf_t *buf, char *err_out, size_t err
                  (unsigned)heap_caps_get_minimum_free_size(dma));
     }
     esp_http_client_cleanup(client);
+    http_phase.finish();
 
     if (err != ESP_OK || status != 200) {
         ESP_LOGE(TAG, "http_get failed: err=%s status=%d", esp_err_to_name(err), status);
@@ -172,7 +208,7 @@ static bool parse_health(cJSON *obj)
    case 9:fresh.cal=v->valueint;break;case 10:fresh.cal_prev=v->valueint;break;
   }
  }
- fresh.valid=true;s_data.health=fresh;return true;
+ fresh.valid=true;s_data.load()->health=fresh;return true;
 }
 
 static bool parse_tasks(cJSON *arr)
@@ -182,7 +218,7 @@ static bool parse_tasks(cJSON *arr)
      cJSON *row=cJSON_GetArrayItem(arr,i);
      if (!cJSON_IsObject(row) || !cJSON_IsString(cJSON_GetObjectItem(row,"t"))) return false;
     }
-    s_data.task_count = 0;
+    s_data.load()->task_count = 0;
 
     int n = cJSON_GetArraySize(arr);
     if (n > BRIDGE_MAX_TASKS) n = BRIDGE_MAX_TASKS;
@@ -191,7 +227,7 @@ static bool parse_tasks(cJSON *arr)
         cJSON *item = cJSON_GetArrayItem(arr, i);
         if (!item) continue;
 
-        bridge_task_t *t = &s_data.tasks[s_data.task_count];
+        bridge_task_t *t = &s_data.load()->tasks[s_data.load()->task_count];
         memset(t, 0, sizeof(*t));
 
         cJSON *title = cJSON_GetObjectItem(item, "t");
@@ -205,9 +241,9 @@ static bool parse_tasks(cJSON *arr)
         if (due && cJSON_IsString(due)) {
             strncpy(t->due, due->valuestring, sizeof(t->due) - 1);
         }
-        s_data.task_count++;
+        s_data.load()->task_count++;
     }
-    s_data.tasks_valid = true;
+    s_data.load()->tasks_valid = true;
     return true;
 }
 
@@ -218,7 +254,7 @@ static bool parse_news(cJSON *arr)
      cJSON *row=cJSON_GetArrayItem(arr,i);
      if (!cJSON_IsObject(row) || !cJSON_IsString(cJSON_GetObjectItem(row,"t"))) return false;
     }
-    s_data.news_count = 0;
+    s_data.load()->news_count = 0;
 
     int n = cJSON_GetArraySize(arr);
     if (n > BRIDGE_MAX_NEWS) n = BRIDGE_MAX_NEWS;
@@ -227,7 +263,7 @@ static bool parse_news(cJSON *arr)
         cJSON *item = cJSON_GetArrayItem(arr, i);
         if (!item) continue;
 
-        bridge_news_t *nw = &s_data.news[s_data.news_count];
+        bridge_news_t *nw = &s_data.load()->news[s_data.load()->news_count];
         memset(nw, 0, sizeof(*nw));
 
         cJSON *title = cJSON_GetObjectItem(item, "t");
@@ -245,16 +281,16 @@ static bool parse_news(cJSON *arr)
         cJSON *h = cJSON_GetObjectItem(item, "h");
         if (h) nw->hours_ago = h->valueint;
 
-        s_data.news_count++;
+        s_data.load()->news_count++;
     }
-    s_data.news_valid = true;
+    s_data.load()->news_valid = true;
     return true;
 }
 
 static void parse_sensors(cJSON *arr)
 {
-    s_data.sensor_count = 0;
-    s_data.sensors_valid = false;
+    s_data.load()->sensor_count = 0;
+    s_data.load()->sensors_valid = false;
     if (!arr || !cJSON_IsArray(arr)) return;
 
     int n = cJSON_GetArraySize(arr);
@@ -264,7 +300,7 @@ static void parse_sensors(cJSON *arr)
         cJSON *item = cJSON_GetArrayItem(arr, i);
         if (!item) continue;
 
-        bridge_sensor_t *s = &s_data.sensors[s_data.sensor_count];
+        bridge_sensor_t *s = &s_data.load()->sensors[s_data.load()->sensor_count];
         memset(s, 0, sizeof(*s));
 
         cJSON *name = cJSON_GetObjectItem(item, "n");
@@ -279,15 +315,15 @@ static void parse_sensors(cJSON *arr)
         if (unit && cJSON_IsString(unit)) {
             strncpy(s->unit, unit->valuestring, sizeof(s->unit) - 1);
         }
-        s_data.sensor_count++;
+        s_data.load()->sensor_count++;
     }
-    s_data.sensors_valid = true;
+    s_data.load()->sensors_valid = true;
 }
 
 static void parse_lights(cJSON *arr)
 {
-    s_data.light_count = 0;
-    s_data.lights_valid = false;
+    s_data.load()->light_count = 0;
+    s_data.load()->lights_valid = false;
     if (!arr || !cJSON_IsArray(arr)) return;
 
     int n = cJSON_GetArraySize(arr);
@@ -297,7 +333,7 @@ static void parse_lights(cJSON *arr)
         cJSON *item = cJSON_GetArrayItem(arr, i);
         if (!item) continue;
 
-        bridge_light_t *l = &s_data.lights[s_data.light_count];
+        bridge_light_t *l = &s_data.load()->lights[s_data.load()->light_count];
         memset(l, 0, sizeof(*l));
 
         cJSON *id = cJSON_GetObjectItem(item, "id");
@@ -314,15 +350,15 @@ static void parse_lights(cJSON *arr)
         cJSON *br = cJSON_GetObjectItem(item, "br");
         if (br) l->brightness = br->valueint;
 
-        s_data.light_count++;
+        s_data.load()->light_count++;
     }
-    s_data.lights_valid = true;
+    s_data.load()->lights_valid = true;
 }
 
 static void parse_climate(cJSON *arr)
 {
-    s_data.climate_count = 0;
-    s_data.climate_valid = false;
+    s_data.load()->climate_count = 0;
+    s_data.load()->climate_valid = false;
     if (!arr || !cJSON_IsArray(arr)) return;
 
     int n = cJSON_GetArraySize(arr);
@@ -330,7 +366,7 @@ static void parse_climate(cJSON *arr)
     for (int i = 0; i < n; i++) {
         cJSON *item = cJSON_GetArrayItem(arr, i);
         if (!item) continue;
-        bridge_climate_t *climate = &s_data.climates[s_data.climate_count];
+        bridge_climate_t *climate = &s_data.load()->climates[s_data.load()->climate_count];
         memset(climate, 0, sizeof(*climate));
 
         cJSON *id = cJSON_GetObjectItem(item, "id");
@@ -350,9 +386,9 @@ static void parse_climate(cJSON *arr)
             climate->target_temp = (float)target->valuedouble;
             climate->has_target_temp = true;
         }
-        s_data.climate_count++;
+        s_data.load()->climate_count++;
     }
-    s_data.climate_valid = true;
+    s_data.load()->climate_valid = true;
 }
 
 static bool finite_number(cJSON *v) {
@@ -362,7 +398,7 @@ static bool finite_number(cJSON *v) {
 static void parse_weather(cJSON *obj)
 {
     // Preserve the last good observation when a section is absent or malformed.
-    s_data.weather.last_attempt_failed = true;
+    s_data.load()->weather.last_attempt_failed = true;
     if (!cJSON_IsObject(obj)) return;
     cJSON *temp = cJSON_GetObjectItem(obj, "temp");
     cJSON *code = cJSON_GetObjectItem(obj, "wc");
@@ -388,12 +424,12 @@ static void parse_weather(cJSON *obj)
     }
     fresh.valid = true;
     fresh.received_ms = esp_timer_get_time() / 1000;
-    s_data.weather = fresh;
+    s_data.load()->weather = fresh;
 }
 
 static void parse_transport(cJSON *arr)
 {
-    s_data.transport.last_attempt_failed = true;
+    s_data.load()->transport.last_attempt_failed = true;
     if (!cJSON_IsArray(arr)) return;
     bridge_transport_t fresh = {};
     int n = cJSON_GetArraySize(arr);
@@ -417,7 +453,7 @@ static void parse_transport(cJSON *arr)
     }
     fresh.valid = true;
     fresh.received_ms = esp_timer_get_time() / 1000;
-    s_data.transport = fresh;
+    s_data.load()->transport = fresh;
 }
 
 static bool section_can_parse(cJSON *root,const char *key,bridge_section_t *state) {
@@ -437,18 +473,20 @@ static void section_received(cJSON *root,const char *key,bridge_section_t *state
 }
 
 static void mark_dashboard_failure() {
+    if (!ensure_bridge_storage() || !s_data_mutex || !s_data) return;
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
-    s_data.weather.last_attempt_failed = s_data.transport.last_attempt_failed = true;
-    s_data.health_state.last_attempt_failed=s_data.tasks_state.last_attempt_failed=s_data.news_state.last_attempt_failed=true;
+    s_data.load()->weather.last_attempt_failed = s_data.load()->transport.last_attempt_failed = true;
+    s_data.load()->health_state.last_attempt_failed=s_data.load()->tasks_state.last_attempt_failed=s_data.load()->news_state.last_attempt_failed=true;
     xSemaphoreGive(s_data_mutex);
 }
 
-void bridge_fetch_and_update(void)
+bool bridge_fetch_and_update(void)
 {
+    if (!ensure_bridge_storage()) return false;
     if (!wifi_is_connected()) {
         snprintf(s_last_error, sizeof(s_last_error), "No WiFi");
         mark_dashboard_failure();
-        return;
+        return false;
     }
 
     snprintf(s_last_error, sizeof(s_last_error), "Fetching...");
@@ -459,7 +497,7 @@ void bridge_fetch_and_update(void)
     http_buf_t resp = {};
     if (!http_get(url, &resp, s_last_error, sizeof(s_last_error))) {
         mark_dashboard_failure();
-        return;
+        return false;
     }
 
     static bool first_dashboard_logged = false;
@@ -467,22 +505,29 @@ void bridge_fetch_and_update(void)
         first_dashboard_logged = true;
         log_heap_snapshot("bridge_success");
     }
+    HeapDiagnosticPhase json_phase(MemoryPhase::PrimaryJson);
     cJSON *root = cJSON_Parse(resp.data);
+    json_phase.parsed(root != nullptr);
     free(resp.data);
     if (!cJSON_IsObject(root)) {
         if (root) cJSON_Delete(root);
         mark_dashboard_failure();
         snprintf(s_last_error, sizeof(s_last_error), "JSON parse error");
-        return;
+        return false;
     }
 
+    if (!s_data_mutex || !s_data) {
+        cJSON_Delete(root);
+        snprintf(s_last_error, sizeof(s_last_error), "Cache unavailable");
+        return false;
+    }
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
     cJSON *ts = cJSON_GetObjectItem(root, "ts");
-    if (ts) s_data.ts = (uint32_t)ts->valueint;
+    if (ts) s_data.load()->ts = (uint32_t)ts->valueint;
 
-    section_received(root,"health",&s_data.health_state,section_can_parse(root,"health",&s_data.health_state) && parse_health(cJSON_GetObjectItem(root,"health")));
-    section_received(root,"tasks",&s_data.tasks_state,section_can_parse(root,"tasks",&s_data.tasks_state) && parse_tasks(cJSON_GetObjectItem(root,"tasks")));
-    section_received(root,"news",&s_data.news_state,section_can_parse(root,"news",&s_data.news_state) && parse_news(cJSON_GetObjectItem(root,"news")));
+    section_received(root,"health",&s_data.load()->health_state,section_can_parse(root,"health",&s_data.load()->health_state) && parse_health(cJSON_GetObjectItem(root,"health")));
+    section_received(root,"tasks",&s_data.load()->tasks_state,section_can_parse(root,"tasks",&s_data.load()->tasks_state) && parse_tasks(cJSON_GetObjectItem(root,"tasks")));
+    section_received(root,"news",&s_data.load()->news_state,section_can_parse(root,"news",&s_data.load()->news_state) && parse_news(cJSON_GetObjectItem(root,"news")));
     parse_sensors(cJSON_GetObjectItem(root, "sensors"));
     parse_lights(cJSON_GetObjectItem(root, "lights"));
     parse_climate(cJSON_GetObjectItem(root, "climate"));
@@ -492,29 +537,30 @@ void bridge_fetch_and_update(void)
 
     cJSON_Delete(root);
     snprintf(s_last_error, sizeof(s_last_error), "OK");
+    return true;
 }
 
 bool bridge_has_data(void)
 {
-    if (!s_data_mutex) return false;
+    if (!ensure_bridge_storage() || !s_data_mutex || !s_data) return false;
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
-    bool available = s_data.ts > 0;
+    bool available = s_data.load()->ts > 0;
     xSemaphoreGive(s_data_mutex);
     return available;
 }
 
 bool bridge_copy_data(bridge_data_t *out)
 {
-    if (!out || !s_data_mutex) return false;
+    if (!ensure_bridge_storage() || !out || !s_data_mutex || !s_data) return false;
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
-    *out = s_data;
+    *out = *s_data.load();
     xSemaphoreGive(s_data_mutex);
     return true;
 }
 
 bool bridge_copy_calendar_data(bridge_cal_data_t *out)
 {
-    if (!out || !s_data_mutex) return false;
+    if (!ensure_bridge_storage() || !out || !s_data_mutex) return false;
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
     *out = s_cal_data;
     xSemaphoreGive(s_data_mutex);
@@ -523,7 +569,7 @@ bool bridge_copy_calendar_data(bridge_cal_data_t *out)
 
 bool bridge_copy_last_error(char *out, size_t out_size)
 {
-    if (!out || out_size == 0 || !s_data_mutex) return false;
+    if (!ensure_bridge_storage() || !out || out_size == 0 || !s_data_mutex) return false;
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
     strncpy(out, s_last_error, out_size - 1);
     out[out_size - 1] = '\0';
@@ -602,20 +648,20 @@ static bool parse_action_observation(cJSON *item, const char *expected, action_o
 }
 static void merge_action_observation(const action_observation_t &observation)
 {
-    if (!observation.available || !s_data_mutex) return;
+    if (!ensure_bridge_storage() || !observation.available || !s_data_mutex || !s_data) return;
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
     // A single-entity read must not replace the selected list or its names.
     if (!strcmp(observation.kind,"light")) {
-        for (int i=0;i<s_data.light_count && i<BRIDGE_MAX_LIGHTS;++i)
-            if (!strcmp(s_data.lights[i].entity_id,observation.entity))
-                s_data.lights[i].on = !strcmp(observation.state,"on");
+        for (int i=0;i<s_data.load()->light_count && i<BRIDGE_MAX_LIGHTS;++i)
+            if (!strcmp(s_data.load()->lights[i].entity_id,observation.entity))
+                s_data.load()->lights[i].on = !strcmp(observation.state,"on");
     } else {
-        for (int i=0;i<s_data.climate_count && i<BRIDGE_MAX_CLIMATES;++i)
-            if (!strcmp(s_data.climates[i].entity_id,observation.entity)) {
-                snprintf(s_data.climates[i].mode,sizeof(s_data.climates[i].mode),"%s",observation.state);
+        for (int i=0;i<s_data.load()->climate_count && i<BRIDGE_MAX_CLIMATES;++i)
+            if (!strcmp(s_data.load()->climates[i].entity_id,observation.entity)) {
+                snprintf(s_data.load()->climates[i].mode,sizeof(s_data.load()->climates[i].mode),"%s",observation.state);
                 if (observation.has_target) {
-                    s_data.climates[i].has_target_temp = true;
-                    s_data.climates[i].target_temp = observation.target;
+                    s_data.load()->climates[i].has_target_temp = true;
+                    s_data.load()->climates[i].target_temp = observation.target;
                 }
             }
     }
@@ -654,9 +700,11 @@ static bridge_action_result_t action_http(const char *entity, const char *body, 
         esp_http_client_cleanup(client); free(response.data); result.error = ACTION_ERROR_UNAUTHORIZED; return result;
     }
     response.deadline_us = esp_timer_get_time() + static_cast<int64_t>(config.timeout_ms) * 1000;
+    HeapDiagnosticPhase http_phase(MemoryPhase::PrimaryHttp);
     esp_err_t error = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    http_phase.finish();
     result.phase = post ? ACTION_UNKNOWN : ACTION_EMPTY;
     result.error = ACTION_ERROR_UPSTREAM_UNAVAILABLE;
     if (response.timed_out || esp_timer_get_time() >= response.deadline_us) {
@@ -756,6 +804,7 @@ void bridge_toggle_light(const char *entity_id)
     config.crt_bundle_attach = esp_crt_bundle_attach;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) { free(resp.data); return; }
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_header(client, "X-API-Key", s_bridge_key);
     if (web_identity_set_http_header(client) != ESP_OK) {
@@ -765,17 +814,21 @@ void bridge_toggle_light(const char *entity_id)
     }
     esp_http_client_set_post_field(client, body, strlen(body));
 
+    HeapDiagnosticPhase http_phase(MemoryPhase::PrimaryHttp);
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    http_phase.finish();
 
     if (err == ESP_OK && status == 200 && resp.data) {
         ESP_LOGI(TAG, "Toggle %s OK", entity_id);
         // Parse fresh lights from response
-        cJSON *root = cJSON_Parse(resp.data);
+        HeapDiagnosticPhase json_phase(MemoryPhase::PrimaryJson);
+    cJSON *root = cJSON_Parse(resp.data);
+    json_phase.parsed(root != nullptr);
         if (root) {
             cJSON *lights = cJSON_GetObjectItem(root, "lights");
-            if (lights) {
+            if (ensure_bridge_storage() && lights && s_data_mutex && s_data) {
                 xSemaphoreTake(s_data_mutex, portMAX_DELAY);
                 parse_lights(lights);
                 xSemaphoreGive(s_data_mutex);
@@ -816,6 +869,7 @@ void bridge_climate_action(const char *entity_id, const char *action, float temp
     config.timeout_ms = 10000;
     config.crt_bundle_attach = esp_crt_bundle_attach;
     esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) { free(resp.data); return; }
     esp_http_client_set_header(client, "Content-Type", "application/json");
     esp_http_client_set_header(client, "X-API-Key", s_bridge_key);
     if (web_identity_set_http_header(client) != ESP_OK) {
@@ -824,15 +878,19 @@ void bridge_climate_action(const char *entity_id, const char *action, float temp
         return;
     }
     esp_http_client_set_post_field(client, body, strlen(body));
+    HeapDiagnosticPhase http_phase(MemoryPhase::PrimaryHttp);
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    http_phase.finish();
 
     if (err == ESP_OK && status == 200 && resp.data) {
-        cJSON *root = cJSON_Parse(resp.data);
+        HeapDiagnosticPhase json_phase(MemoryPhase::PrimaryJson);
+    cJSON *root = cJSON_Parse(resp.data);
+    json_phase.parsed(root != nullptr);
         if (root) {
             cJSON *climate = cJSON_GetObjectItem(root, "climate");
-            if (climate) {
+            if (ensure_bridge_storage() && climate && s_data_mutex && s_data) {
                 xSemaphoreTake(s_data_mutex, portMAX_DELAY);
                 parse_climate(climate);
                 xSemaphoreGive(s_data_mutex);
@@ -846,21 +904,30 @@ void bridge_climate_action(const char *entity_id, const char *action, float temp
     free(resp.data);
 }
 
-static void mark_calendar_failure(int year, int month, int day) {
+// Offline, no retry runs until Wi-Fi returns, so the UI must not keep showing
+// "loading": report the failure as final for display purposes right away.
+static void mark_calendar_failure(int year, int month, int day, bool offline = false) {
+    if (!ensure_bridge_storage() || !s_data_mutex) return;
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
     if (s_cal_data.year != year || s_cal_data.month != month || s_cal_data.day != day) {
         s_cal_data = {};
         s_cal_data.year = year; s_cal_data.month = month; s_cal_data.day = day;
     }
     s_cal_data.last_attempt_failed = true;
+    s_cal_data.failures = offline ? calendar_refresh_t::kFastRetries + 1 : s_calendar_refresh.failures;
     xSemaphoreGive(s_data_mutex);
 }
 
 void bridge_fetch_calendar(int year, int month, int day)
 {
+    if (!ensure_bridge_storage() || !s_data_mutex) return;
     // Default to a bounded retry; a complete HTTP/JSON reply below promotes to 2 min.
-    s_calendar_refresh.complete(year,month,day,esp_timer_get_time()/1000,true);
-    if (!wifi_is_connected()) { mark_calendar_failure(year, month, day); return; }
+    // Retry sooner while this date has nothing on screen yet.
+    xSemaphoreTake(s_data_mutex, portMAX_DELAY);
+    const bool has_data = s_cal_data.valid && s_cal_data.year == year && s_cal_data.month == month && s_cal_data.day == day;
+    xSemaphoreGive(s_data_mutex);
+    s_calendar_refresh.complete(year,month,day,esp_timer_get_time()/1000,true,has_data);
+    if (!wifi_is_connected()) { mark_calendar_failure(year, month, day, true); return; }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/api/calendar?date=%04d-%02d-%02d", s_bridge_url, year, month, day);
@@ -873,7 +940,9 @@ void bridge_fetch_calendar(int year, int month, int day)
         return;
     }
 
+    HeapDiagnosticPhase json_phase(MemoryPhase::PrimaryJson);
     cJSON *root = cJSON_Parse(resp.data);
+    json_phase.parsed(root != nullptr);
     free(resp.data);
     if (!root || !cJSON_IsArray(root)) {
         if (root) cJSON_Delete(root);
@@ -881,6 +950,7 @@ void bridge_fetch_calendar(int year, int month, int day)
         return;
     }
 
+    if (!s_data_mutex) { cJSON_Delete(root); return; }
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
     s_cal_data.count = 0;
     s_cal_data.year = year;
@@ -914,6 +984,7 @@ void bridge_fetch_calendar(int year, int month, int day)
     s_cal_data.valid = true;
     s_cal_data.received_ms = esp_timer_get_time() / 1000;
     s_cal_data.last_attempt_failed = false;
+    s_cal_data.failures = 0;
     s_cal_data.completeness_known = resp.calendar_state != 0;
     s_cal_data.sources_partial = resp.calendar_state == 2;
     s_cal_data.cache_stale = s_cal_data.sources_partial && resp.cache_stale;
@@ -922,7 +993,18 @@ void bridge_fetch_calendar(int year, int month, int day)
     cJSON_Delete(root);
 }
 
+void bridge_calendar_select(int year, int month, int day)
+{
+    s_calendar_selected.store(calendar_pack_date(year, month, day), std::memory_order_release);
+}
+
 void bridge_refresh_calendar_if_due(void) {
- if (!wifi_is_connected() || !s_calendar_refresh.due(esp_timer_get_time()/1000)) return;
- bridge_fetch_calendar(s_calendar_refresh.year,s_calendar_refresh.month,s_calendar_refresh.day);
+    int y = 0, m = 0, d = 0;
+    if (!s_calendar_refresh.next(esp_timer_get_time() / 1000,
+                                 s_calendar_selected.load(std::memory_order_acquire), y, m, d)) return;
+    // Without Wi-Fi a scheduled refresh waits; a newly selected date is still
+    // marked failed at once so the UI leaves "loading" for a clear state.
+    if (!wifi_is_connected() && s_calendar_refresh.attempted &&
+        y == s_calendar_refresh.year && m == s_calendar_refresh.month && d == s_calendar_refresh.day) return;
+    bridge_fetch_calendar(y, m, d);
 }

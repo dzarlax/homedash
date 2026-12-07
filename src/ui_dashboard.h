@@ -22,6 +22,8 @@ void ui_dashboard_update_ha(const bridge_data_t *data);
 void ui_dashboard_update_time(void);
 
 bool ui_dashboard_reader_open(void);
+// LVGL thread: suppress covered dashboard redraws while a photo is published.
+void ui_dashboard_set_photo_active(bool active);
 // Called with the LVGL lock after explicit photo-frame exit.
 void ui_dashboard_photo_exit(void);
 bool ui_dashboard_apply_brightness(const web_preferences_t *prefs);
