@@ -904,7 +904,9 @@ void bridge_climate_action(const char *entity_id, const char *action, float temp
     free(resp.data);
 }
 
-static void mark_calendar_failure(int year, int month, int day) {
+// Offline, no retry runs until Wi-Fi returns, so the UI must not keep showing
+// "loading": report the failure as final for display purposes right away.
+static void mark_calendar_failure(int year, int month, int day, bool offline = false) {
     if (!ensure_bridge_storage() || !s_data_mutex) return;
     xSemaphoreTake(s_data_mutex, portMAX_DELAY);
     if (s_cal_data.year != year || s_cal_data.month != month || s_cal_data.day != day) {
@@ -912,7 +914,7 @@ static void mark_calendar_failure(int year, int month, int day) {
         s_cal_data.year = year; s_cal_data.month = month; s_cal_data.day = day;
     }
     s_cal_data.last_attempt_failed = true;
-    s_cal_data.failures = s_calendar_refresh.failures;
+    s_cal_data.failures = offline ? calendar_refresh_t::kFastRetries + 1 : s_calendar_refresh.failures;
     xSemaphoreGive(s_data_mutex);
 }
 
@@ -925,7 +927,7 @@ void bridge_fetch_calendar(int year, int month, int day)
     const bool has_data = s_cal_data.valid && s_cal_data.year == year && s_cal_data.month == month && s_cal_data.day == day;
     xSemaphoreGive(s_data_mutex);
     s_calendar_refresh.complete(year,month,day,esp_timer_get_time()/1000,true,has_data);
-    if (!wifi_is_connected()) { mark_calendar_failure(year, month, day); return; }
+    if (!wifi_is_connected()) { mark_calendar_failure(year, month, day, true); return; }
 
     char url[256];
     snprintf(url, sizeof(url), "%s/api/calendar?date=%04d-%02d-%02d", s_bridge_url, year, month, day);

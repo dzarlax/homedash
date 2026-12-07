@@ -233,7 +233,10 @@ int main() {
     assert(calls==oldcalls && s_cal_data.valid && !s_cal_data.last_attempt_failed);
     bridge_calendar_select(2026,12,6); bridge_refresh_calendar_if_due();
     assert(calls==oldcalls && !s_cal_data.valid && s_cal_data.day==6 && s_cal_data.last_attempt_failed);
-    connected=true;
-    puts("PASS: calendar follows the selected date, survives lost requests, coalesces taps and retries quickly");
+    assert(s_cal_data.failures > calendar_refresh_t::kFastRetries); // UI shows the error, not "loading"
+    fake_now+=600000000; bridge_refresh_calendar_if_due(); assert(calls==oldcalls); // still offline: no retry
+    connected=true; bridge_refresh_calendar_if_due();                               // back online: retry at once
+    assert(calls==oldcalls+1 && s_cal_data.valid && s_cal_data.day==6 && s_cal_data.failures==0);
+    puts("PASS: calendar follows the selected date, survives lost requests, coalesces taps, retries quickly and reports offline at once");
     puts("PASS: dashboard receipt, stale retention, recovery, selected-day failure; typed action HTTP, explicit intents, bounded responses, legacy acceptance, normalized observations, safe errors and single-entity merge");
 }
