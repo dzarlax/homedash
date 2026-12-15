@@ -27,7 +27,7 @@ constexpr int32_t kCardWidth = 720;
 constexpr int32_t kTop = 18;
 constexpr int32_t kVerticalPad = 10;
 constexpr int32_t kRowGap = 5;
-constexpr uint32_t kBriefMs = 15000;
+constexpr int32_t kCompactLines = 3;
 constexpr uint32_t kLongMs = 35000;
 constexpr int32_t kPad = 22;
 constexpr uint32_t kTickMs = 1000;
@@ -82,7 +82,10 @@ int32_t set_fitted_text(lv_obj_t *label, const lv_font_t *font, int max_lines, c
     lv_point_t size;
     lv_text_get_size(&size, text, font, 0, 0, kTextWidth, LV_TEXT_FLAG_NONE);
     const int32_t limit = max_lines * lv_font_get_line_height(font);
-    lv_obj_set_height(label, size.y > limit ? limit : LV_SIZE_CONTENT);
+    // Resolve the new height before LONG_DOT sees the text. Otherwise LVGL
+    // can truncate a multi-line notice to the previous card's single row.
+    lv_obj_set_height(label, size.y > limit ? limit : size.y);
+    lv_obj_update_layout(label);
     lv_label_set_text(label, text);
     return size.y > limit ? limit : size.y;
 }
@@ -133,13 +136,8 @@ void render() {
     const int more = model->visible_count(now) - 1;
     const char *locale = ui_strings_locale();
     const bool content_changed = !shown_visible || strcmp(shown_id, c->id) || shown_rev != c->rev;
-    if (!content_changed && compact_at && now >= compact_at) {
-        compact_at = 0;
-        lv_label_set_text_static(body_label, "");
-        lv_obj_add_flag(body_label, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_update_layout(card);
-    }
-    if (!content_changed && !strcmp(shown_locale, locale) && shown_more == more) {
+    const bool compact_now = !content_changed && compact_at && now >= compact_at;
+    if (!content_changed && !compact_now && !strcmp(shown_locale, locale) && shown_more == more) {
         report_urgent(c->urgency == notice::Urgent);
         return;
     }
@@ -149,7 +147,7 @@ void render() {
         lv_obj_move_foreground(card);
         lv_obj_update_layout(card);
     }
-    if (content_changed) {
+    if (content_changed || compact_now) {
         apply_style(c->urgency);
         char text[notice::kBodyCap + 4];
         const bool title_dots = c->truncated && !c->body[0];
@@ -162,11 +160,13 @@ void render() {
             const int32_t line = lv_font_get_line_height(&font_montserrat_16_cyr);
             const int32_t half = lv_display_get_vertical_resolution(lv_obj_get_display(card)) / 2;
             const int32_t available = half - 2 * (kVerticalPad + kRowGap) - line - title_height;
-            const int32_t cap = c->urgency == notice::Info ? 3 : 10;
+            const int32_t cap = compact_now ? kCompactLines : 10;
             const int32_t rows = available / line;
             const int32_t fitted = rows < 1 ? 1 : rows > cap ? cap : rows;
             const int32_t height = set_fitted_text(body_label, &font_montserrat_16_cyr, fitted, text);
-            compact_at = now + (height > 3 * line ? kLongMs : kBriefMs);
+            if (c->urgency != notice::Urgent && height > kCompactLines * line) {
+                compact_at = now + kLongMs;
+            }
             lv_obj_remove_flag(body_label, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_label_set_text_static(body_label, "");
