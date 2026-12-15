@@ -132,9 +132,9 @@ static void test_ui() {
     ui_notice_apply(&l);
     assert(!ui_notice_is_visible());
 
-    // Long text stays within two title lines and three body lines.
+    // Long unbroken words wrap at the actual font width and fit half the screen.
     std::string long_text;
-    for (int i = 0; i < 60; ++i) long_text += "word ";
+    long_text.assign(950, 'W');
     d = doc({card("8", 1, "normal", long_text.c_str(), long_text.c_str(), 60000)});
     assert(notice::parse(d.c_str(), fake_now, &l));
     ui_notice_apply(&l);
@@ -142,8 +142,75 @@ static void test_ui() {
     lv_obj_t *title = lv_obj_get_child(ui_notice_sim_card(), 1);
     lv_obj_t *body = lv_obj_get_child(ui_notice_sim_card(), 2);
     assert(lv_obj_get_height(title) == 2 * lv_font_get_line_height(lv_obj_get_style_text_font(title, 0)));
-    assert(lv_obj_get_height(body) == 3 * lv_font_get_line_height(lv_obj_get_style_text_font(body, 0)));
-    assert(lv_obj_get_height(ui_notice_sim_card()) < 260);
+    const int line = lv_font_get_line_height(lv_obj_get_style_text_font(body, 0));
+    assert(lv_obj_get_height(body) == 8 * line);
+    assert(strstr(ui_notice_sim_body(), "..."));
+    assert(lv_obj_get_height(ui_notice_sim_card()) <= 300);
+    const int expanded = lv_obj_get_height(ui_notice_sim_card());
+    advance(20000);
+    ui_notice_apply(&l);
+    advance(14899);
+    ui_notice_tick();
+    assert(lv_obj_get_height(ui_notice_sim_card()) == expanded);
+    advance(1);
+    ui_notice_tick();
+    assert(ui_notice_is_visible() && lv_obj_get_height(body) == 3 * line);
+    assert(!lv_obj_has_flag(body, LV_OBJ_FLAG_HIDDEN));
+    assert(ui_notice_sim_body()[0] == 'W' && strstr(ui_notice_sim_body(), "..."));
+    assert(lv_obj_get_height(ui_notice_sim_card()) < expanded);
+    ui_notice_apply(&l);
+    assert(lv_obj_get_height(body) == 3 * line);
+
+    // Revision changes expand again, including across different scripts.
+    std::string ru;
+    for (int i = 0; i < 10; ++i) ru += "Доставка перенесена на завтра до 20:00.\\n";
+    d = doc({card("8", 2, "urgent", "Перенос доставки", ru.c_str(), 40000)});
+    assert(notice::parse(d.c_str(), fake_now, &l));
+    ui_notice_apply(&l);
+    assert(urgent_state && lv_obj_get_height(body) == 9 * line);
+    assert(lv_obj_get_height(ui_notice_sim_card()) <= 300);
+    advance(35000);
+    ui_notice_apply(&l);
+    assert(urgent_state && lv_obj_get_height(body) == 9 * line);
+    assert(strstr(ui_notice_sim_body(), "Доставка"));
+    advance(5000);
+    assert(!urgent_state && !ui_notice_is_visible());
+
+    // The FedEx deadline must survive both timer boundaries and repeated polls.
+    const char *deadline = "Срок — 16.12.2026 до 20:00. Раньше — 15.12.2026 до 20:00.";
+    d = doc({card("9", 1, "normal", "FedEx Tracking · Назначена доставка", deadline, 120000)});
+    assert(notice::parse(d.c_str(), fake_now, &l));
+    ui_notice_apply(&l);
+    assert(lv_obj_get_height(body) == line);
+    for (int ms : {15000, 20000, 84999}) {
+        advance(ms);
+        ui_notice_apply(&l);
+        assert(!lv_obj_has_flag(body, LV_OBJ_FLAG_HIDDEN));
+        assert(!strcmp(ui_notice_sim_body(), deadline));
+    }
+    advance(1);
+    ui_notice_tick();
+    assert(!ui_notice_is_visible() && !*ui_notice_sim_body());
+
+    d = doc({card("10", 1, "normal", "Calendar", "one\\ntwo\\nthree", 60000)});
+    assert(notice::parse(d.c_str(), fake_now, &l));
+    ui_notice_apply(&l);
+    advance(36000);
+    assert(lv_obj_get_height(body) == 3 * line);
+    assert(!strcmp(ui_notice_sim_body(), "one\ntwo\nthree"));
+    lv_obj_send_event(ui_notice_sim_card(), LV_EVENT_CLICKED, nullptr);
+    assert(!ui_notice_is_visible());
+
+    d = doc({card("11", 1, "info", "Info", "one\\ntwo\\nthree\\nfour", 40000)});
+    assert(notice::parse(d.c_str(), fake_now, &l));
+    ui_notice_apply(&l);
+    assert(lv_obj_get_height(body) == 4 * line);
+    advance(35000);
+    ui_notice_tick();
+    assert(lv_obj_get_height(body) == 3 * line);
+    assert(!strncmp(ui_notice_sim_body(), "one\ntwo\n", 8));
+    advance(5000);
+    assert(!ui_notice_is_visible());
 }
 
 int main() {
