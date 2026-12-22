@@ -11,6 +11,10 @@ void photo_frame_apply_web_preferences(bool enabled, int idle_seconds,
 // Call from the LVGL thread to bypass the idle delay for this session.
 bool photo_frame_start_now(void);
 bool photo_frame_touch(bool pressed);
+// LVGL thread: reports whether a widget above the photo owns this point. Such
+// presses go to LVGL and leave the photo on screen.
+typedef bool (*photo_frame_touch_owner_cb_t)(int x, int y);
+void photo_frame_set_touch_owner(photo_frame_touch_owner_cb_t owner);
 // Call before wake-touch filtering on every input sample.
 void photo_frame_observe_raw_touch(bool pressed);
 void photo_frame_filter_touch(bool pressed, uint16_t x, uint16_t y,

@@ -78,7 +78,8 @@ static int displayed = -1;
 static bool gesture = false, physical_down = false;
 static bool voice_active = false;
 static bool raw_touch_down = false, raw_touch_known = false, swallow_voice_release = false;
-static bool backlight_passthrough = false;
+static bool touch_passthrough = false;
+static photo_frame_touch_owner_cb_t touch_owner = nullptr;
 static bool touch_started_in_photo = false, controls_visible = false;
 static bool slideshow_paused = false, info_hidden = false, load_error = false;
 static bool retry_requested = false, stale_refresh_pending = false;
@@ -1378,6 +1379,7 @@ bool photo_frame_start_now() {
   tick(nullptr);
   return true;
 }
+void photo_frame_set_touch_owner(photo_frame_touch_owner_cb_t owner) { touch_owner = owner; }
 bool photo_frame_touch(bool pressed) {
   return process_photo_touch(pressed, 0, 0);
 }
@@ -1397,11 +1399,15 @@ void photo_frame_filter_touch(bool pressed, uint16_t x, uint16_t y,
     data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
     return;
   }
-  if (pressed && !physical_down && ui_dashboard_backlight_preview_contains(x, y)) backlight_passthrough = true;
-  if (backlight_passthrough) {
+  // A press that starts on a widget above the photo belongs to that widget until
+  // release: it must neither exit the photo nor count as a photo gesture.
+  if (pressed && !physical_down &&
+      (ui_dashboard_backlight_preview_contains(x, y) ||
+       (overlay && touch_owner && touch_owner(x, y)))) touch_passthrough = true;
+  if (touch_passthrough) {
     data->point.x = x; data->point.y = y;
     data->state = pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
-    if (!pressed) backlight_passthrough = false;
+    if (!pressed) touch_passthrough = false;
     return;
   }
   if (process_photo_touch(pressed, x, y)) {
@@ -1425,7 +1431,7 @@ void photo_frame_set_voice_active(bool active) {
     physical_down = touch_started_in_photo = gesture = false;
     touch_hold_opened = touch_hold_cancelled = false;
     touch_start_action = -1;
-    backlight_passthrough = false;
+    touch_passthrough = false;
   }
   voice_active = active;
   if (!active) { last_touch = now(); last_slide = now(); }

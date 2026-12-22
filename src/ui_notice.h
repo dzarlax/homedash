@@ -21,6 +21,8 @@ void ui_notice_apply(const notice::List *list);
 // Re-evaluates expiry, suppression and locale; also runs from a 1 s timer.
 void ui_notice_tick(void);
 bool ui_notice_is_visible(void);
+// True when the visible card covers this screen point.
+bool ui_notice_contains(int x, int y);
 
 #if defined(SIMULATOR)
 const char *ui_notice_sim_title(void);

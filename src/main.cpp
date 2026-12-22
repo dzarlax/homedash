@@ -923,6 +923,7 @@ extern "C" void app_main(void)
         ui_dashboard_create();
         photo_frame_ui_init();
         ui_notice_create(notice_now_ms, notice_suppressed, ui_dashboard_set_notice_urgent);
+        photo_frame_set_touch_owner(ui_notice_contains);
         lvgl_port_unlock();
     }
 

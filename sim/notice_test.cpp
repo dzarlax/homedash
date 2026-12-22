@@ -147,21 +147,18 @@ static void test_ui() {
     assert(strstr(ui_notice_sim_body(), "..."));
     assert(lv_obj_get_height(ui_notice_sim_card()) <= 300);
     const int expanded = lv_obj_get_height(ui_notice_sim_card());
-    advance(20000);
-    ui_notice_apply(&l);
-    advance(14899);
-    ui_notice_tick();
-    assert(lv_obj_get_height(ui_notice_sim_card()) == expanded);
+    // A long non-urgent card keeps its full height until its deadline.
+    for (int ms : {20000, 15000, 24899}) {
+        advance(ms);
+        ui_notice_apply(&l);
+        assert(ui_notice_is_visible() && lv_obj_get_height(body) == 8 * line);
+        assert(lv_obj_get_height(ui_notice_sim_card()) == expanded);
+    }
     advance(1);
     ui_notice_tick();
-    assert(ui_notice_is_visible() && lv_obj_get_height(body) == 3 * line);
-    assert(!lv_obj_has_flag(body, LV_OBJ_FLAG_HIDDEN));
-    assert(ui_notice_sim_body()[0] == 'W' && strstr(ui_notice_sim_body(), "..."));
-    assert(lv_obj_get_height(ui_notice_sim_card()) < expanded);
-    ui_notice_apply(&l);
-    assert(lv_obj_get_height(body) == 3 * line);
+    assert(!ui_notice_is_visible());
 
-    // Revision changes expand again, including across different scripts.
+    // Revision changes resize the card, including across different scripts.
     std::string ru;
     for (int i = 0; i < 10; ++i) ru += "Доставка перенесена на завтра до 20:00.\\n";
     d = doc({card("8", 2, "urgent", "Перенос доставки", ru.c_str(), 40000)});
@@ -205,11 +202,21 @@ static void test_ui() {
     assert(notice::parse(d.c_str(), fake_now, &l));
     ui_notice_apply(&l);
     assert(lv_obj_get_height(body) == 4 * line);
-    advance(35000);
+    advance(39999);
     ui_notice_tick();
-    assert(lv_obj_get_height(body) == 3 * line);
-    assert(!strncmp(ui_notice_sim_body(), "one\ntwo\n", 8));
-    advance(5000);
+    assert(lv_obj_get_height(body) == 4 * line);
+    assert(!strcmp(ui_notice_sim_body(), "one\ntwo\nthree\nfour"));
+    advance(1);
+    ui_notice_tick();
+    assert(!ui_notice_is_visible());
+
+    // Tap still dismisses a long card after the old 35 s mark.
+    d = doc({card("12", 1, "normal", "Mail", "one\\ntwo\\nthree\\nfour\\nfive\\nsix", 120000)});
+    assert(notice::parse(d.c_str(), fake_now, &l));
+    ui_notice_apply(&l);
+    advance(36000);
+    assert(lv_obj_get_height(body) == 6 * line);
+    lv_obj_send_event(ui_notice_sim_card(), LV_EVENT_CLICKED, nullptr);
     assert(!ui_notice_is_visible());
 }
 

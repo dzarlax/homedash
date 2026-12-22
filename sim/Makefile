@@ -146,11 +146,19 @@ $(BUILD)/stubs_photo_test.o: stubs.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -DPHOTO_FRAME_TEST -c $< -o $@
 
+$(BUILD)/ui_notice.o: $(SRC_DIR)/ui_notice.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
+
+$(BUILD)/notice_model.o: $(SRC_DIR)/notice_model.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
+
 $(BUILD)/photo_frame_test.o: photo_frame_test.cpp $(SRC_DIR)/photo_frame.cpp $(SRC_DIR)/ui_dashboard.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -DPHOTO_FRAME_TEST -c $< -o $@
 
-$(BUILD)/photo_frame_test: $(BUILD)/photo_frame_test.o $(LVGL_OBJS) $(BUILD)/stubs_photo_test.o $(BUILD)/web_settings.o $(BUILD)/ui_strings.o $(BUILD)/weather_icons.o $(FONT_OBJS) $(CJSON_OBJ) $(BUILD)/ui_voice_pair.o
+$(BUILD)/photo_frame_test: $(BUILD)/photo_frame_test.o $(BUILD)/ui_notice.o $(BUILD)/notice_model.o $(LVGL_OBJS) $(BUILD)/stubs_photo_test.o $(BUILD)/web_settings.o $(BUILD)/ui_strings.o $(BUILD)/weather_icons.o $(FONT_OBJS) $(CJSON_OBJ) $(BUILD)/ui_voice_pair.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ -lm -lpthread
 
 test-photo-frame: $(BUILD)/photo_frame_test
@@ -434,7 +442,7 @@ test-voice-memory:
 $(BUILD)/photo_frame_asan.o: photo_frame_test.cpp $(SRC_DIR)/photo_frame.cpp $(SRC_DIR)/ui_dashboard.cpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -DPHOTO_FRAME_TEST -fsanitize=address,undefined -fno-omit-frame-pointer -c $< -o $@
 
-$(BUILD)/photo_frame_asan: $(BUILD)/photo_frame_asan.o $(LVGL_OBJS) $(BUILD)/stubs_photo_test.o $(BUILD)/web_settings.o $(BUILD)/ui_strings.o $(BUILD)/weather_icons.o $(FONT_OBJS) $(CJSON_OBJ) $(BUILD)/ui_voice_pair.o
+$(BUILD)/photo_frame_asan: $(BUILD)/photo_frame_asan.o $(BUILD)/ui_notice.o $(BUILD)/notice_model.o $(LVGL_OBJS) $(BUILD)/stubs_photo_test.o $(BUILD)/web_settings.o $(BUILD)/ui_strings.o $(BUILD)/weather_icons.o $(FONT_OBJS) $(CJSON_OBJ) $(BUILD)/ui_voice_pair.o
 	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined $^ -o $@ -lm -lpthread
 
 .PHONY: test-photo-ownership-asan

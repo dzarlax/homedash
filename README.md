@@ -413,6 +413,7 @@ legacy event-array body. The display warns about partial calendars and avoids
 calling an unverified empty response a free day; older Bridges remain supported.
 
 In the photo frame, a short tap on the photo exits directly to the dashboard.
+A tap on a notice card above the photo hides only that card; the photo stays.
 Hold still for about 0.7 seconds to open a compact control bar; releasing that
 hold keeps the frame open, and the bar remains available for five seconds.
 Swipe left/right or use the arrows to navigate the current manifest order. Pause stops

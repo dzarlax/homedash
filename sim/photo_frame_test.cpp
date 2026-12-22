@@ -1,5 +1,6 @@
 #include "../src/photo_frame.cpp"
 #include "../src/ui_dashboard.cpp"
+#include "../src/ui_notice.h"
 #include <cassert>
 #include "brightness_fixture.h"
 #include <cstdio>
@@ -753,10 +754,42 @@ int main() {
   photo_frame_observe_raw_touch(false);
   photo_frame_filter_touch(false, 0, 0, &voice_data);
   assert(voice_data.state == LV_INDEV_STATE_RELEASED && overlay && !physical_down);
+  // A notice card above the photo owns its touches: a tap hides only the card.
+  ui_notice_create([]() -> uint64_t { return 1000; }, nullptr, nullptr);
+  photo_frame_set_touch_owner(ui_notice_contains);
+  notice::List notices = {};
+  assert(notice::parse("{\"v\":1,\"notices\":["
+                       "{\"notice_id\":\"1\",\"rev\":1,\"urgency\":\"normal\",\"title\":\"First\",\"body\":\"one\\ntwo\\nthree\\nfour\",\"expires_in_ms\":60000},"
+                       "{\"notice_id\":\"2\",\"rev\":1,\"urgency\":\"info\",\"title\":\"Second\",\"body\":\"\",\"expires_in_ms\":60000}]}",
+                       1000, &notices));
+  ui_notice_apply(&notices);
+  lv_obj_t *notice_photo = overlay;
+  assert(overlay && ui_notice_contains(500, 60) && !ui_notice_contains(10, 60));
+  pointer(indev, true, 500, 60);
+  assert(!physical_down && !touch_started_in_photo);
+  pointer(indev, false, 0, 0);
+  assert(!strcmp(ui_notice_sim_title(), "Second") && overlay == notice_photo);
+  // Holding or dragging on the card neither opens controls nor changes the photo.
+  pointer(indev, true, 500, 40);
+  ++fake_seconds; tick(nullptr);
+  assert(!controls_visible && overlay == notice_photo);
+  pointer(indev, true, 500, 400);
+  pointer(indev, false, 0, 0);
+  assert(!ui_notice_is_visible() && overlay == notice_photo && !controls_visible && !busy.load());
+  // Without a card the same point belongs to the photo again.
+  assert(!ui_notice_contains(500, 60));
+  // A tap beside a visible card still exits the photo and keeps the card.
+  notices.cards[0].rev = 2;
+  ui_notice_apply(&notices);
+  assert(ui_notice_is_visible());
   // Exit is explicit, and the same gesture cannot relaunch the frame.
-  pointer(indev, true, 740, 20);
+  pointer(indev, true, 940, 20);
   pointer(indev, false, 0, 0);
   assert(!overlay && !manual_requested && !busy.load());
+  assert(ui_notice_is_visible());
+  notices.count = 0;
+  ui_notice_apply(&notices);
+  assert(!ui_notice_is_visible());
   // A failed manual attempt leaves photo mode closed.
   assert(photo_frame_start_now());
   assert(busy.load() && photo_state()->job.kind == MANIFEST);

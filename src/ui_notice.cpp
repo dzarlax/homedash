@@ -27,8 +27,7 @@ constexpr int32_t kCardWidth = 720;
 constexpr int32_t kTop = 18;
 constexpr int32_t kVerticalPad = 10;
 constexpr int32_t kRowGap = 5;
-constexpr int32_t kCompactLines = 3;
-constexpr uint32_t kLongMs = 35000;
+constexpr int32_t kMaxBodyLines = 10;
 constexpr int32_t kPad = 22;
 constexpr uint32_t kTickMs = 1000;
 constexpr int32_t kTextWidth = kCardWidth - (kPad + 10) - kPad; // border 8 + pads
@@ -51,7 +50,6 @@ uint64_t shown_rev;
 char shown_locale[12];
 int shown_more = -1;
 bool shown_visible;
-uint64_t compact_at;
 bool urgent_reported;
 
 uint64_t now_ms() { return now_cb ? now_cb() : 0; }
@@ -99,7 +97,6 @@ void report_urgent(bool urgent) {
 void hide_card() {
     if (card && shown_visible) lv_obj_add_flag(card, LV_OBJ_FLAG_HIDDEN);
     shown_visible = false;
-    compact_at = 0;
     shown_id[0] = '\0';
     shown_rev = 0;
     shown_more = -1;
@@ -136,8 +133,7 @@ void render() {
     const int more = model->visible_count(now) - 1;
     const char *locale = ui_strings_locale();
     const bool content_changed = !shown_visible || strcmp(shown_id, c->id) || shown_rev != c->rev;
-    const bool compact_now = !content_changed && compact_at && now >= compact_at;
-    if (!content_changed && !compact_now && !strcmp(shown_locale, locale) && shown_more == more) {
+    if (!content_changed && !strcmp(shown_locale, locale) && shown_more == more) {
         report_urgent(c->urgency == notice::Urgent);
         return;
     }
@@ -147,12 +143,11 @@ void render() {
         lv_obj_move_foreground(card);
         lv_obj_update_layout(card);
     }
-    if (content_changed || compact_now) {
+    if (content_changed) {
         apply_style(c->urgency);
         char text[notice::kBodyCap + 4];
         const bool title_dots = c->truncated && !c->body[0];
         snprintf(text, sizeof(text), "%s%s", c->title, title_dots ? "..." : "");
-        compact_at = 0;
         const int32_t title_height = set_fitted_text(title_label, &font_montserrat_24_cyr, 2, text);
         if (c->body[0]) {
             snprintf(text, sizeof(text), "%s%s", c->body, c->truncated ? "..." : "");
@@ -160,13 +155,9 @@ void render() {
             const int32_t line = lv_font_get_line_height(&font_montserrat_16_cyr);
             const int32_t half = lv_display_get_vertical_resolution(lv_obj_get_display(card)) / 2;
             const int32_t available = half - 2 * (kVerticalPad + kRowGap) - line - title_height;
-            const int32_t cap = compact_now ? kCompactLines : 10;
             const int32_t rows = available / line;
-            const int32_t fitted = rows < 1 ? 1 : rows > cap ? cap : rows;
-            const int32_t height = set_fitted_text(body_label, &font_montserrat_16_cyr, fitted, text);
-            if (c->urgency != notice::Urgent && height > kCompactLines * line) {
-                compact_at = now + kLongMs;
-            }
+            const int32_t fitted = rows < 1 ? 1 : rows > kMaxBodyLines ? kMaxBodyLines : rows;
+            set_fitted_text(body_label, &font_montserrat_16_cyr, fitted, text);
             lv_obj_remove_flag(body_label, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_label_set_text_static(body_label, "");
@@ -280,6 +271,13 @@ void ui_notice_apply(const notice::List *list) {
 void ui_notice_tick(void) { render(); }
 
 bool ui_notice_is_visible(void) { return shown_visible; }
+
+bool ui_notice_contains(int x, int y) {
+    if (!card || !shown_visible) return false;
+    lv_area_t area;
+    lv_obj_get_coords(card, &area);
+    return x >= area.x1 && x <= area.x2 && y >= area.y1 && y <= area.y2;
+}
 
 #if defined(SIMULATOR)
 const char *ui_notice_sim_title(void) { return title_label ? lv_label_get_text(title_label) : ""; }
